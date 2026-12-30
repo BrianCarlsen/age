@@ -19,12 +19,14 @@
 
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
 #include "executor/nodeModifyTable.h"
 #include "storage/bufmgr.h"
 #include "utils/rls.h"
 
+#include "catalog/ag_label.h"
 #include "executor/cypher_executor.h"
 #include "executor/cypher_utils.h"
 #include "utils/age_global_graph.h"
@@ -33,20 +35,18 @@
 
 static void begin_cypher_set(CustomScanState *node, EState *estate,
                                 int eflags);
-static TupleTableSlot *exec_cypher_set(CustomScanState *node);
 static void end_cypher_set(CustomScanState *node);
-static void rescan_cypher_set(CustomScanState *node);
 
-static void process_update_list(CustomScanState *node);
+static bool process_update_list(CustomScanState *node);
 static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
                                      TupleTableSlot *elemTupleSlot,
                                      EState *estate, HeapTuple old_tuple);
 
 const CustomExecMethods cypher_set_exec_methods = {SET_SCAN_STATE_NAME,
                                                       begin_cypher_set,
-                                                      exec_cypher_set,
+                                                      exec_write_clause,
                                                       end_cypher_set,
-                                                      rescan_cypher_set,
+                                                      rescan_write_clause,
                                                       NULL,
                                                       NULL,
                                                       NULL,
@@ -80,20 +80,6 @@ static void begin_cypher_set(CustomScanState *node, EState *estate,
 
         ExecAssignProjectionInfo(&node->ss.ps, tupdesc);
     }
-
-    /*
-     * Postgres does not assign the es_output_cid in queries that do
-     * not write to disk, ie: SELECT commands. We need the command id
-     * for our clauses, and we may need to initialize it. We cannot use
-     * GetCurrentCommandId because there may be other cypher clauses
-     * that have modified the command id.
-     */
-    if (estate->es_output_cid == 0)
-    {
-        estate->es_output_cid = estate->es_snapshot->curcid;
-    }
-
-    Increment_Estate_CommandId(estate);
 }
 
 static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
@@ -186,20 +172,9 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
 
         if (result == TM_SelfModified)
         {
-            if (hufd.cmax != cid)
-            {
-                ereport(ERROR,
-                        (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
-                         errmsg("tuple to be updated was already modified")));
-            }
-
-            if (close_indices)
-            {
-                ExecCloseIndices(resultRelInfo);
-            }
-            estate->es_result_relations = saved_resultRels;
-
-            return tuple;
+            ereport(ERROR,
+                    (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
+                     errmsg("tuple to be updated was already modified")));
         }
 
         if (result != TM_Ok)
@@ -222,12 +197,9 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
     }
     else if (lock_result == TM_SelfModified)
     {
-        if (hufd.cmax != cid)
-        {
-            ereport(ERROR,
-                    (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
-                     errmsg("tuple to be updated was already modified")));
-        }
+        ereport(ERROR,
+                (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
+                 errmsg("tuple to be updated was already modified")));
     }
     else
     {
@@ -240,31 +212,6 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
     estate->es_result_relations = saved_resultRels;
 
     return tuple;
-}
-
-/*
- * When SET or REMOVE is the last Cypher clause, consume all input from the
- * previous clauses in the first call of exec_cypher_set.
- */
-static void process_all_tuples(CustomScanState *node)
-{
-    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
-    TupleTableSlot *slot;
-    EState *estate = css->css.ss.ps.state;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
-
-    do
-    {
-        /* Release scratch retained by the preceding input row. */
-        ResetExprContext(econtext);
-        process_update_list(node);
-
-        /* Release generated-column scratch before reading the next row. */
-        ResetPerTupleExprContext(estate);
-        Decrement_Estate_CommandId(estate)
-        slot = ExecProcNode(node->ss.ps.lefttree);
-        Increment_Estate_CommandId(estate)
-    } while (!TupIsNull(slot));
 }
 
 /*
@@ -356,11 +303,11 @@ static agtype_value *replace_entity_in_path(agtype_value *path,
 }
 
 /*
- * When a vertex or edge is updated, we need to update the vertex
- * or edge if it is contained within a path. Scan through scanTupleSlot
- * to find all paths and check if they need to be updated.
+ * When a vertex or edge is updated, all copies of it in the row have to be
+ * updated: other variables can refer to the same entity, and paths can contain
+ * it.
  */
-static void update_all_paths(CustomScanState *node, graphid id,
+static void update_entity_copies(CustomScanState *node, graphid id,
                              agtype *updated_entity)
 {
     ExprContext *econtext = node->ss.ps.ps_ExprContext;
@@ -394,8 +341,21 @@ static void update_all_paths(CustomScanState *node, graphid id,
 
         original_entity_value = get_ith_agtype_value_from_container(&original_entity->root, 0);
 
+        /* another variable for the same entity */
+        if (original_entity_value->type == AGTV_VERTEX ||
+            original_entity_value->type == AGTV_EDGE)
+        {
+            agtype_value *other_id =
+                GET_AGTYPE_VALUE_OBJECT_VALUE(original_entity_value, "id");
+
+            if (other_id->val.int_value == id)
+            {
+                scanTupleSlot->tts_values[i] =
+                    AGTYPE_P_GET_DATUM(updated_entity);
+            }
+        }
         /* we found a path */
-        if (original_entity_value->type == AGTV_PATH)
+        else if (original_entity_value->type == AGTV_PATH)
         {
             /* check if the path contains the entity. */
             if (check_path(original_entity_value, id))
@@ -523,6 +483,106 @@ void close_entity_rel_cache(HTAB **cache)
 }
 
 /*
+ * Give an entity in the current row the properties that are stored now.
+ *
+ * The row can be older than an update of the entity: by an earlier clause that
+ * used another variable, or by this clause for an earlier row. An update
+ * writes all properties, and would undo the earlier one if it started from the
+ * properties in the row.
+ */
+static void refresh_entity(CustomScanState *node,
+                           cypher_update_information *set_info,
+                           AttrNumber position, HTAB **rel_cache)
+{
+    TupleTableSlot *row = node->ss.ps.ps_ExprContext->ecxt_scantuple;
+    EState *estate = node->ss.ps.state;
+    EntityRelCacheEntry *entry;
+    agtype_value *entity;
+    agtype_value *id;
+    agtype_value *label;
+    char *label_name;
+    ScanKeyData key;
+    SysScanDesc scan;
+    HeapTuple tuple;
+    CommandId saved_cid = estate->es_snapshot->curcid;
+
+    /* apply_update_list() reports values that can't be updated */
+    if (row->tts_isnull[position - 1] ||
+        TupleDescAttr(row->tts_tupleDescriptor,
+                      position - 1)->atttypid != AGTYPEOID)
+    {
+        return;
+    }
+
+    entity = get_ith_agtype_value_from_container(
+        &DATUM_GET_AGTYPE_P(row->tts_values[position - 1])->root, 0);
+    if (entity->type != AGTV_VERTEX && entity->type != AGTV_EDGE)
+    {
+        return;
+    }
+
+    id = GET_AGTYPE_VALUE_OBJECT_VALUE(entity, "id");
+    label = GET_AGTYPE_VALUE_OBJECT_VALUE(entity, "label");
+    label_name = pnstrdup(label->val.string.val, label->val.string.len);
+    entry = get_entity_rel(rel_cache, node, set_info->graph_name, label_name);
+
+    /* the id is the first column of vertex and edge tables */
+    ScanKeyInit(&key, Anum_ag_label_vertex_table_id, BTEqualStrategyNumber,
+                F_GRAPHIDEQ, GRAPHID_GET_DATUM(id->val.int_value));
+
+    estate->es_snapshot->curcid = GetCurrentCommandId(false);
+    scan = systable_beginscan(entry->resultRelInfo->ri_RelationDesc,
+                              entry->index_oid, OidIsValid(entry->index_oid),
+                              estate->es_snapshot, 1, &key);
+    tuple = systable_getnext(scan);
+
+    /* it is gone if an earlier clause deleted it */
+    if (HeapTupleIsValid(tuple))
+    {
+        TupleDesc desc =
+            RelationGetDescr(entry->resultRelInfo->ri_RelationDesc);
+        bool is_vertex = entity->type == AGTV_VERTEX;
+        bool isnull;
+        Datum properties;
+
+        properties = heap_getattr(tuple, is_vertex ?
+                                  Anum_ag_label_vertex_table_properties :
+                                  Anum_ag_label_edge_table_properties,
+                                  desc, &isnull);
+        if (!isnull)
+        {
+            Datum current;
+
+            if (is_vertex)
+            {
+                current = make_vertex(GRAPHID_GET_DATUM(id->val.int_value),
+                                      string_to_agtype(label_name),
+                                      properties);
+            }
+            else
+            {
+                agtype_value *start =
+                    GET_AGTYPE_VALUE_OBJECT_VALUE(entity, "start_id");
+                agtype_value *end =
+                    GET_AGTYPE_VALUE_OBJECT_VALUE(entity, "end_id");
+
+                current = make_edge(GRAPHID_GET_DATUM(id->val.int_value),
+                                    GRAPHID_GET_DATUM(start->val.int_value),
+                                    GRAPHID_GET_DATUM(end->val.int_value),
+                                    string_to_agtype(label_name), properties);
+            }
+
+            row->tts_values[position - 1] = current;
+            update_entity_copies(node, id->val.int_value,
+                                 DATUM_GET_AGTYPE_P(current));
+        }
+    }
+
+    systable_endscan(scan);
+    estate->es_snapshot->curcid = saved_cid;
+}
+
+/*
  * Core SET logic that can be called from any executor (SET, MERGE, etc.).
  * Takes the CustomScanState for expression context and a
  * cypher_update_information describing which properties to set. The caller owns
@@ -568,6 +628,14 @@ void apply_update_list(CustomScanState *node,
 
     /* reset loop index */
     lidx = 0;
+
+    /* the updates below replace all properties, so start from current ones */
+    foreach (lc, set_info->set_items)
+    {
+        refresh_entity(node, set_info,
+                       ((cypher_update_item *) lfirst(lc))->entity_position,
+                       rel_cache);
+    }
 
     /* iterate through SET set items */
     foreach (lc, set_info->set_items)
@@ -774,7 +842,7 @@ void apply_update_list(CustomScanState *node,
          * the updated entity is contained within them and replace the entity
          * if it is.
          */
-        update_all_paths(node,
+        update_entity_copies(node,
                          id->val.int_value, DATUM_GET_AGTYPE_P(new_entity));
 
         /*
@@ -893,6 +961,9 @@ void apply_update_list(CustomScanState *node,
         estate->es_snapshot->curcid = cid;
         ExecDropSingleTupleTableSlot(slot);
 
+        /* the same entity can be updated again, through another variable */
+        CommandCounterIncrement();
+
         /* increment loop index */
         lidx++;
     }
@@ -903,69 +974,14 @@ void apply_update_list(CustomScanState *node,
     MemoryContextSwitchTo(old_context);
 }
 
-static void process_update_list(CustomScanState *node)
+/* Update the entities of one input row. */
+static bool process_update_list(CustomScanState *node)
 {
     cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
 
     apply_update_list(node, css->set_list, &css->rel_cache);
-}
 
-static TupleTableSlot *exec_cypher_set(CustomScanState *node)
-{
-    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
-    ResultRelInfo **saved_resultRels;
-    EState *estate = css->css.ss.ps.state;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
-    TupleTableSlot *slot;
-
-    saved_resultRels = estate->es_result_relations;
-
-    /* Release EState per-tuple scratch before fetching the next input row. */
-    ResetPerTupleExprContext(estate);
-
-    /* Process the subtree first */
-    Decrement_Estate_CommandId(estate);
-    slot = ExecProcNode(node->ss.ps.lefttree);
-    Increment_Estate_CommandId(estate);
-
-    if (TupIsNull(slot))
-    {
-        return NULL;
-    }
-
-    econtext->ecxt_scantuple =
-        node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-    if (CYPHER_CLAUSE_IS_TERMINAL(css->flags))
-    {
-        estate->es_result_relations = saved_resultRels;
-
-        process_all_tuples(node);
-
-        /* increment the command counter to reflect the updates */
-        CommandCounterIncrement();
-
-        /* invalidate VLE cache — graph was mutated */
-        increment_graph_version(get_graph_oid(css->set_list->graph_name));
-
-        return NULL;
-    }
-
-    /* Release scratch allocated by this CustomScan for the preceding row. */
-    ResetExprContext(econtext);
-    process_update_list(node);
-
-    /* increment the command counter to reflect the updates */
-    CommandCounterIncrement();
-
-    /* invalidate VLE cache — graph was mutated */
-    increment_graph_version(get_graph_oid(css->set_list->graph_name));
-
-    estate->es_result_relations = saved_resultRels;
-
-    econtext->ecxt_scantuple = ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
-
-    return ExecProject(node->ss.ps.ps_ProjInfo);
+    return true;
 }
 
 static void end_cypher_set(CustomScanState *node)
@@ -974,19 +990,7 @@ static void end_cypher_set(CustomScanState *node)
 
     close_entity_rel_cache(&css->rel_cache);
 
-    ExecEndNode(node->ss.ps.lefttree);
-}
-
-static void rescan_cypher_set(CustomScanState *node)
-{
-    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
-    char *clause_name = css->set_list->clause_name;
-
-     ereport(ERROR,
-             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                      errmsg("cypher %s clause cannot be rescanned",
-                             clause_name),
-                      errhint("its unsafe to use joins in a query with a Cypher %s clause", clause_name)));
+    end_write_clause(node);
 }
 
 Node *create_cypher_set_plan_state(CustomScan *cscan)
@@ -1010,6 +1014,11 @@ Node *create_cypher_set_plan_state(CustomScan *cscan)
 
     cypher_css->css.ss.ps.type = T_CustomScanState;
     cypher_css->css.methods = &cypher_set_exec_methods;
+
+    cypher_css->write.clause_name = set_list->clause_name;
+    cypher_css->write.terminal = CYPHER_CLAUSE_IS_TERMINAL(cypher_css->flags);
+    cypher_css->write.graph_oid = get_graph_oid(set_list->graph_name);
+    cypher_css->write.process_row = process_update_list;
 
     return (Node *)cypher_css;
 }

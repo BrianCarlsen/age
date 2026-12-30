@@ -292,22 +292,9 @@ bool entity_exists(EState *estate, Oid graph_oid, graphid id)
     ScanKeyInit(&scan_keys[0], 1, BTEqualStrategyNumber,
                 F_GRAPHIDEQ, GRAPHID_GET_DATUM(id));
 
-    /*
-     * Temporarily advance the snapshot's curcid so that entities inserted
-     * by preceding clauses (e.g., CREATE) in the same query are visible.
-     * CREATE calls CommandCounterIncrement() which advances the global
-     * CID, but does not update es_snapshot->curcid. The Decrement/Increment
-     * CID macros used by the executors can leave curcid behind the global
-     * CID, making recently created entities invisible to this scan.
-     *
-     * Use Max to ensure we never decrease curcid. The executor macros
-     * (Increment_Estate_CommandId) can push curcid above the global CID,
-     * and blindly assigning GetCurrentCommandId could make tuples that
-     * are visible at the current curcid become invisible.
-     */
+    /* also find an entity that this statement created */
     saved_curcid = estate->es_snapshot->curcid;
-    estate->es_snapshot->curcid = Max(saved_curcid,
-                                      GetCurrentCommandId(false));
+    estate->es_snapshot->curcid = GetCurrentCommandId(false);
 
     rel = table_open(label->relation, RowExclusiveLock);
 
@@ -362,28 +349,10 @@ bool entity_exists(EState *estate, Oid graph_oid, graphid id)
 /*
  * Insert the edge/vertex tuple into the table and indices. Check that the
  * table's constraints have not been violated.
- *
- * This function defaults to, and flags for update, the currentCommandId. If
- * you need to pass a specific cid and avoid using the currentCommandId, use
- * insert_entity_tuple_cid instead.
  */
 HeapTuple insert_entity_tuple(ResultRelInfo *resultRelInfo,
                               TupleTableSlot *elemTupleSlot,
                               EState *estate)
-{
-    return insert_entity_tuple_cid(resultRelInfo, elemTupleSlot, estate,
-                                   GetCurrentCommandId(true));
-}
-
-/*
- * Insert the edge/vertex tuple into the table and indices. Check that the
- * table's constraints have not been violated.
- *
- * This function uses the passed cid for updates.
- */
-HeapTuple insert_entity_tuple_cid(ResultRelInfo *resultRelInfo,
-                                  TupleTableSlot *elemTupleSlot,
-                                  EState *estate, CommandId cid)
 {
     HeapTuple tuple = NULL;
 
@@ -429,8 +398,8 @@ HeapTuple insert_entity_tuple_cid(ResultRelInfo *resultRelInfo,
     }
 
     /* Insert the tuple normally */
-    table_tuple_insert(resultRelInfo->ri_RelationDesc, elemTupleSlot, cid, 0,
-                       NULL);
+    table_tuple_insert(resultRelInfo->ri_RelationDesc, elemTupleSlot,
+                       GetCurrentCommandId(true), 0, NULL);
 
     /* Insert index entries for the tuple */
     if (resultRelInfo->ri_NumIndices > 0)

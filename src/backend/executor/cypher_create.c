@@ -29,9 +29,8 @@
 
 static void begin_cypher_create(CustomScanState *node, EState *estate,
                                 int eflags);
-static TupleTableSlot *exec_cypher_create(CustomScanState *node);
+static bool process_create_row(CustomScanState *node);
 static void end_cypher_create(CustomScanState *node);
-static void rescan_cypher_create(CustomScanState *node);
 
 static void create_edge(cypher_create_custom_scan_state *css,
                         cypher_target_node *node, Datum prev_vertex_id,
@@ -46,9 +45,9 @@ static void process_pattern(cypher_create_custom_scan_state *css);
 
 const CustomExecMethods cypher_create_exec_methods = {CREATE_SCAN_STATE_NAME,
                                                       begin_cypher_create,
-                                                      exec_cypher_create,
+                                                      exec_write_clause,
                                                       end_cypher_create,
-                                                      rescan_cypher_create,
+                                                      rescan_write_clause,
                                                       NULL,
                                                       NULL,
                                                       NULL,
@@ -132,20 +131,6 @@ static void begin_cypher_create(CustomScanState *node, EState *estate,
             }
         }
     }
-
-    /*
-     * Postgres does not assign the es_output_cid in queries that do
-     * not write to disk, ie: SELECT commands. We need the command id
-     * for our clauses, and we may need to initialize it. We cannot use
-     * GetCurrentCommandId because there may be other cypher clauses
-     * that have modified the command id.
-     */
-    if (estate->es_output_cid == 0)
-    {
-        estate->es_output_cid = estate->es_snapshot->curcid;
-    }
-
-    Increment_Estate_CommandId(estate);
 }
 
 /*
@@ -191,79 +176,12 @@ static void process_pattern(cypher_create_custom_scan_state *css)
     }
 }
 
-static TupleTableSlot *exec_cypher_create(CustomScanState *node)
+/* Create the pattern for one input row. */
+static bool process_create_row(CustomScanState *node)
 {
-    cypher_create_custom_scan_state *css =
-        (cypher_create_custom_scan_state *)node;
-    EState *estate = css->css.ss.ps.state;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
-    TupleTableSlot *slot;
-    bool terminal = CYPHER_CLAUSE_IS_TERMINAL(css->flags);
-    bool used = false;
+    process_pattern((cypher_create_custom_scan_state *) node);
 
-    /*
-     * If the CREATE clause was the final cypher clause written then we aren't
-     * returning anything from this result node. So the exec_cypher_create
-     * function will only be called once. Therefore we will process all tuples
-     * from the subtree at once.
-     */
-    do
-    {
-        /* Release generated-column scratch from the preceding row. */
-        ResetPerTupleExprContext(estate);
-
-        /*Process the subtree first */
-        Decrement_Estate_CommandId(estate)
-        slot = ExecProcNode(node->ss.ps.lefttree);
-        Increment_Estate_CommandId(estate)
-
-        /* break when there are no tuples */
-        if (TupIsNull(slot))
-        {
-            break;
-        }
-
-        /* setup the scantuple that the process_pattern needs */
-        econtext->ecxt_scantuple =
-            node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-        process_pattern(css);
-
-        /*
-         * This may not be necessary. If we have an empty pattern, nothing was
-         * inserted and the current command Id was not used. So, only flag it
-         * if there is a non empty pattern.
-         */
-        if (list_length(css->pattern) > 0)
-        {
-            /* the current command Id has been used */
-            used = true;
-        }
-    } while (terminal);
-
-    /*
-     * If the current command Id wasn't used, nothing was inserted and we're
-     * done.
-     */
-    if (!used)
-    {
-        return NULL;
-    }
-
-    /* update the current command Id */
-    CommandCounterIncrement();
-
-    /* invalidate VLE cache — graph was mutated */
-    increment_graph_version(css->graph_oid);
-
-    /* if this was a terminal CREATE just return NULL */
-    if (terminal)
-    {
-        return NULL;
-    }
-
-    econtext->ecxt_scantuple = ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
-    return ExecProject(node->ss.ps.ps_ProjInfo);
+    return true;
 }
 
 static void end_cypher_create(CustomScanState *node)
@@ -272,10 +190,7 @@ static void end_cypher_create(CustomScanState *node)
         (cypher_create_custom_scan_state *)node;
     ListCell *lc;
 
-    /* increment the command counter */
-    CommandCounterIncrement();
-
-    ExecEndNode(node->ss.ps.lefttree);
+    end_write_clause(node);
 
     foreach (lc, css->pattern)
     {
@@ -302,13 +217,6 @@ static void end_cypher_create(CustomScanState *node)
     }
 }
 
-static void rescan_cypher_create(CustomScanState *node)
-{
-    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                    errmsg("cypher create clause cannot be rescanned"),
-                    errhint("its unsafe to use joins in a query with a Cypher CREATE clause")));
-}
-
 Node *create_cypher_create_plan_state(CustomScan *cscan)
 {
     cypher_create_custom_scan_state *cypher_css =
@@ -333,6 +241,11 @@ Node *create_cypher_create_plan_state(CustomScan *cscan)
 
     cypher_css->css.ss.ps.type = T_CustomScanState;
     cypher_css->css.methods = &cypher_create_exec_methods;
+
+    cypher_css->write.clause_name = "CREATE";
+    cypher_css->write.terminal = CYPHER_CLAUSE_IS_TERMINAL(cypher_css->flags);
+    cypher_css->write.graph_oid = cypher_css->graph_oid;
+    cypher_css->write.process_row = process_create_row;
 
     return (Node *)cypher_css;
 }

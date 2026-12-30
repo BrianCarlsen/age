@@ -119,6 +119,7 @@ OBJS = src/backend/age.o \
        src/backend/executor/cypher_merge.o \
        src/backend/executor/cypher_set.o \
        src/backend/executor/cypher_utils.o \
+       src/backend/executor/cypher_write.o \
        src/backend/nodes/ag_nodes.o \
        src/backend/nodes/cypher_copyfuncs.o \
        src/backend/nodes/cypher_outfuncs.o \
@@ -209,6 +210,7 @@ REGRESS = scan \
           cypher_union \
           cypher_call \
           cypher_merge \
+          cypher_write \
           cypher_subquery \
           age_global_graph \
           age_load \

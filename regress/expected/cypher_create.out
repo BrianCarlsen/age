@@ -538,8 +538,11 @@ cypher('cypher_create', $$
 	CREATE (b)
 	RETURN b
 $$) as t(b agtype);
-ERROR:  cypher create clause cannot be rescanned
-HINT:  its unsafe to use joins in a query with a Cypher CREATE clause
+                               a                                |                               b                                
+----------------------------------------------------------------+----------------------------------------------------------------
+ {"id": 281474976710678, "label": "", "properties": {}}::vertex | {"id": 281474976710679, "label": "", "properties": {}}::vertex
+(1 row)
+
 -- column definition list for CREATE clause must contain a single agtype
 -- attribute
 SELECT * FROM cypher('cypher_create', $$CREATE ()$$) AS (a int);
@@ -650,7 +653,7 @@ SELECT * FROM cypher('cypher_create', $$
 $$) as (n1 agtype, e agtype, n2 agtype);
                                n1                               |                                                            e                                                             |                               n2                               
 ----------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------
- {"id": 281474976710681, "label": "", "properties": {}}::vertex | {"id": 3940649673949185, "label": "new", "end_id": 281474976710681, "start_id": 281474976710681, "properties": {}}::edge | {"id": 281474976710681, "label": "", "properties": {}}::vertex
+ {"id": 281474976710682, "label": "", "properties": {}}::vertex | {"id": 3940649673949185, "label": "new", "end_id": 281474976710682, "start_id": 281474976710682, "properties": {}}::edge | {"id": 281474976710682, "label": "", "properties": {}}::vertex
 (1 row)
 
 SELECT * FROM cypher('cypher_create', $$
@@ -669,7 +672,7 @@ SELECT * FROM cypher('cypher_create', $$
 $$) as (n1 agtype, e agtype, n2 agtype);
                                n1                               |                                                            e                                                             |                               n2                               
 ----------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------
- {"id": 281474976710682, "label": "", "properties": {}}::vertex | {"id": 3940649673949187, "label": "new", "end_id": 281474976710682, "start_id": 281474976710682, "properties": {}}::edge | {"id": 281474976710682, "label": "", "properties": {}}::vertex
+ {"id": 281474976710683, "label": "", "properties": {}}::vertex | {"id": 3940649673949187, "label": "new", "end_id": 281474976710683, "start_id": 281474976710683, "properties": {}}::edge | {"id": 281474976710683, "label": "", "properties": {}}::vertex
 (1 row)
 
 SELECT * FROM cypher('cypher_create', $$
@@ -895,7 +898,7 @@ SELECT * FROM cypher('cypher_create', $$
 $$) as (r agtype);
                                r                                
 ----------------------------------------------------------------
- {"id": 281474976710685, "label": "", "properties": {}}::vertex
+ {"id": 281474976710686, "label": "", "properties": {}}::vertex
 (1 row)
 
 SELECT * FROM cypher('cypher_create', $$
@@ -903,7 +906,7 @@ SELECT * FROM cypher('cypher_create', $$
 $$) as (m agtype);
                                m                                
 ----------------------------------------------------------------
- {"id": 281474976710689, "label": "", "properties": {}}::vertex
+ {"id": 281474976710690, "label": "", "properties": {}}::vertex
 (1 row)
 
 --

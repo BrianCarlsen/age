@@ -33,9 +33,9 @@
 
 static void begin_cypher_delete(CustomScanState *node, EState *estate,
                                 int eflags);
-static TupleTableSlot *exec_cypher_delete(CustomScanState *node);
+static bool process_delete_row(CustomScanState *node);
+static void finish_delete(CustomScanState *node, bool found_rows);
 static void end_cypher_delete(CustomScanState *node);
-static void rescan_cypher_delete(CustomScanState *node);
 
 static void process_delete_list(CustomScanState *node);
 
@@ -48,9 +48,9 @@ static void delete_entity(EState *estate, ResultRelInfo *resultRelInfo,
 
 const CustomExecMethods cypher_delete_exec_methods = {DELETE_SCAN_STATE_NAME,
                                                       begin_cypher_delete,
-                                                      exec_cypher_delete,
+                                                      exec_write_clause,
                                                       end_cypher_delete,
-                                                      rescan_cypher_delete,
+                                                      rescan_write_clause,
                                                       NULL,
                                                       NULL,
                                                       NULL,
@@ -111,88 +111,29 @@ static void begin_cypher_delete(CustomScanState *node, EState *estate,
     css->vertex_id_htab = hash_create(DELETE_VERTEX_HTAB_NAME,
                                       DELETE_VERTEX_HTAB_SIZE, &hashctl,
                                       HASH_ELEM | HASH_FUNCTION);
+}
 
-    /*
-     * Postgres does not assign the es_output_cid in queries that do
-     * not write to disk, ie: SELECT commands. We need the command id
-     * for our clauses, and we may need to initialize it. We cannot use
-     * GetCurrentCommandId because there may be other cypher clauses
-     * that have modified the command id.
-     */
-    if (estate->es_output_cid == 0)
-        estate->es_output_cid = estate->es_snapshot->curcid;
+/* Delete the entities of one input row. */
+static bool process_delete_row(CustomScanState *node)
+{
+    process_delete_list(node);
 
-    Increment_Estate_CommandId(estate);
+    return true;
 }
 
 /*
- * Called once per tuple. If this is a terminal DELETE clause
- * process everyone of its child tuple, otherwise process the
- * next tuple.
+ * DETACH DELETE: delete the edges of the deleted vertices, so that the next
+ * clause doesn't see them. For a plain DELETE a later clause may still delete
+ * them. It is checked after all clauses ran.
  */
-static TupleTableSlot *exec_cypher_delete(CustomScanState *node)
+static void finish_delete(CustomScanState *node, bool found_rows)
 {
     cypher_delete_custom_scan_state *css =
         (cypher_delete_custom_scan_state *)node;
-    EState *estate = css->css.ss.ps.state;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
-    TupleTableSlot *slot;
 
-    if (CYPHER_CLAUSE_IS_TERMINAL(css->flags))
+    if (css->delete_data->detach)
     {
-        /*
-         * If the DELETE clause was the final cypher clause written
-         * then we aren't returning anything from this result node.
-         * So the exec_cypher_delete function will only be called once.
-         * Therefore we will process all tuples from the subtree at once.
-         */
-        while(true)
-        {
-            /* Release CustomScan and EState scratch from the preceding row. */
-            ResetExprContext(econtext);
-            ResetPerTupleExprContext(estate);
-
-            /* Process the subtree first */
-            Decrement_Estate_CommandId(estate)
-            slot = ExecProcNode(node->ss.ps.lefttree);
-            Increment_Estate_CommandId(estate)
-
-            if (TupIsNull(slot))
-                break;
-
-            /* setup the scantuple that the process_delete_list needs */
-            econtext->ecxt_scantuple =
-                node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-            process_delete_list(node);
-        }
-
-        return NULL;
-    }
-    else
-    {
-        /* Release CustomScan and EState scratch from the preceding row. */
-        ResetExprContext(econtext);
-        ResetPerTupleExprContext(estate);
-
-        /* Process the subtree first */
-        Decrement_Estate_CommandId(estate)
-        slot = ExecProcNode(node->ss.ps.lefttree);
-        Increment_Estate_CommandId(estate)
-
-        if (TupIsNull(slot))
-            return NULL;
-
-        /* setup the scantuple that the process_delete_list needs */
-        econtext->ecxt_scantuple =
-            node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-        process_delete_list(node);
-
-        econtext->ecxt_scantuple =
-            ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
-
-        return ExecProject(node->ss.ps.ps_ProjInfo);
+        check_for_connected_edges(node);
     }
 }
 
@@ -205,30 +146,9 @@ static void end_cypher_delete(CustomScanState *node)
     cypher_delete_custom_scan_state *css =
         (cypher_delete_custom_scan_state *)node;
 
-    check_for_connected_edges(node);
+    end_write_clause(node);
 
-    /* invalidate VLE cache — graph was mutated */
-    increment_graph_version(css->delete_data->graph_oid);
-
-    hash_destroy(((cypher_delete_custom_scan_state *)node)->vertex_id_htab);
-
-    ExecEndNode(node->ss.ps.lefttree);
-}
-
-/*
- * Used for rewinding the scan state and reprocessing the results.
- *
- * XXX: This is not currently supported. We need to find out
- * when this function will be called and determine a process
- * for allowing the Delete clause to run multiple times without
- * redundant edits to the database.
- */
-static void rescan_cypher_delete(CustomScanState *node)
-{
-     ereport(ERROR,
-             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                      errmsg("cypher DELETE clause cannot be rescanned"),
-                      errhint("its unsafe to use joins in a query with a Cypher DELETE clause")));
+    hash_destroy(css->vertex_id_htab);
 }
 
 /*
@@ -257,6 +177,14 @@ Node *create_cypher_delete_plan_state(CustomScan *cscan)
 
     cypher_css->css.ss.ps.type = T_CustomScanState;
     cypher_css->css.methods = &cypher_delete_exec_methods;
+
+    cypher_css->write.clause_name = "DELETE";
+    cypher_css->write.terminal = CYPHER_CLAUSE_IS_TERMINAL(cypher_css->flags);
+    cypher_css->write.graph_oid = delete_data->graph_oid;
+    cypher_css->write.process_row = process_delete_row;
+    cypher_css->write.finish = finish_delete;
+    cypher_css->write.check =
+        delete_data->detach ? NULL : check_for_connected_edges;
 
     return (Node *)cypher_css;
 }
@@ -368,7 +296,6 @@ static void delete_entity(EState *estate, ResultRelInfo *resultRelInfo,
 
         /* Update command id in estate */
         estate->es_snapshot->curcid = GetCurrentCommandId(false);
-        estate->es_output_cid = GetCurrentCommandId(false);
     }
     else if (lock_result != TM_Invisible && lock_result != TM_SelfModified)
     {
@@ -498,7 +425,6 @@ static void process_delete_list(CustomScanState *node)
          * Setup the scan description, with the correct snapshot and scan keys.
          */
         estate->es_snapshot->curcid = GetCurrentCommandId(false);
-        estate->es_output_cid = GetCurrentCommandId(false);
 
         if (OidIsValid(index_oid))
         {
@@ -729,6 +655,12 @@ static void check_for_connected_edges(CustomScanState *node)
     EState *estate = css->css.ss.ps.state;
     char *graph_name = css->delete_data->graph_name;
 
+    /* nothing to look for if no vertex was deleted */
+    if (hash_get_num_entries(css->vertex_id_htab) == 0)
+    {
+        return;
+    }
+
     /* scans each label from css->edge_labels */
     foreach (lc, css->edge_labels)
     {
@@ -750,7 +682,6 @@ static void check_for_connected_edges(CustomScanState *node)
         rel = resultRelInfo->ri_RelationDesc;
         relid = RelationGetRelid(rel);
         estate->es_snapshot->curcid = GetCurrentCommandId(false);
-        estate->es_output_cid = GetCurrentCommandId(false);
 
         /*
          * For DETACH DELETE with RLS enabled, compile the security qual

@@ -24,6 +24,7 @@
 #include "nodes/execnodes.h"
 
 #include "nodes/cypher_nodes.h"
+#include "utils/tuplestore.h"
 #include "utils/agtype.h"
 
 /* declaration of a useful postgres macro that isn't in a header file */
@@ -31,19 +32,41 @@
 #define ItemPointerGetDatum(X)	 PointerGetDatum(X)
 
 /*
- * When executing the children of the CREATE, SET, REMOVE, and
- * DELETE clauses, we need to alter the command id in the estate
- * and the snapshot. That way we can hide the modified tuples from
- * the sub clauses that should not know what their parent clauses are
- * doing.
+ * State shared by the clauses that write: CREATE, SET, REMOVE, DELETE and
+ * MERGE. See cypher_write.c.
  */
-#define Increment_Estate_CommandId(estate) \
-    estate->es_output_cid++; \
-    estate->es_snapshot->curcid++;
+typedef struct cypher_write_state
+{
+    const char *clause_name;
+    bool terminal;                  /* last clause, returns no rows */
+    Oid graph_oid;
 
-#define Decrement_Estate_CommandId(estate) \
-    estate->es_output_cid--; \
-    estate->es_snapshot->curcid--;
+    /* Write one input row. Returns false if no more rows are needed. */
+    bool (*process_row)(CustomScanState *node);
+    /* Optional: complete the clause after the last input row. */
+    void (*finish)(CustomScanState *node, bool found_rows);
+    /* Optional: check the result after all clauses of the statement ran. */
+    void (*check)(CustomScanState *node);
+
+    bool done;                      /* all input rows are written */
+    bool checked;
+    Tuplestorestate *rows;          /* result, unless terminal */
+    TupleTableSlot *row_slot;       /* for reading from rows */
+} cypher_write_state;
+
+/* The scan states of all writing clauses start with these fields. */
+typedef struct cypher_write_scan_state
+{
+    CustomScanState css;
+    cypher_write_state write;
+} cypher_write_scan_state;
+
+void cypher_write_init(void);
+void cypher_write_fini(void);
+TupleTableSlot *exec_write_clause(CustomScanState *node);
+void emit_write_clause_row(CustomScanState *node);
+void rescan_write_clause(CustomScanState *node);
+void end_write_clause(CustomScanState *node);
 
 #define DELETE_VERTEX_HTAB_NAME "delete_vertex_htab"
 #define DELETE_VERTEX_HTAB_SIZE 1000000
@@ -51,6 +74,7 @@
 typedef struct cypher_create_custom_scan_state
 {
     CustomScanState css;
+    cypher_write_state write;
     CustomScan *cs;
     List *pattern;
     List *path_values;
@@ -62,6 +86,7 @@ typedef struct cypher_create_custom_scan_state
 typedef struct cypher_set_custom_scan_state
 {
     CustomScanState css;
+    cypher_write_state write;
     CustomScan *cs;
     cypher_update_information *set_list;
     int flags;
@@ -71,6 +96,7 @@ typedef struct cypher_set_custom_scan_state
 typedef struct cypher_delete_custom_scan_state
 {
     CustomScanState css;
+    cypher_write_state write;
     CustomScan *cs;
     cypher_delete_information *delete_data;
     int flags;
@@ -98,6 +124,7 @@ typedef struct cypher_delete_custom_scan_state
 typedef struct cypher_merge_custom_scan_state
 {
     CustomScanState css;
+    cypher_write_state write;
     CustomScan *cs;
     cypher_merge_information *merge_information;
     int flags;
@@ -105,13 +132,7 @@ typedef struct cypher_merge_custom_scan_state
     List *path_values;
     Oid graph_oid;
     AttrNumber merge_function_attr;
-    bool created_new_path;
-    bool found_a_path;
-    CommandId base_currentCommandId;
     struct created_path *created_paths_list;
-    List *eager_tuples;
-    int eager_tuples_index;
-    bool eager_buffer_filled;
     cypher_update_information *on_match_set_info;   /* NULL if not specified */
     cypher_update_information *on_create_set_info;   /* NULL if not specified */
     HTAB *rel_cache;                /* labels opened by apply_update_list */
@@ -151,9 +172,6 @@ bool entity_exists(EState *estate, Oid graph_oid, graphid id);
 HeapTuple insert_entity_tuple(ResultRelInfo *resultRelInfo,
                               TupleTableSlot *elemTupleSlot,
                               EState *estate);
-HeapTuple insert_entity_tuple_cid(ResultRelInfo *resultRelInfo,
-                                  TupleTableSlot *elemTupleSlot,
-                                  EState *estate, CommandId cid);
 
 /* RLS support */
 void setup_wcos(ResultRelInfo *resultRelInfo, EState *estate,

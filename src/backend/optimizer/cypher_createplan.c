@@ -22,6 +22,9 @@
 #include "executor/cypher_executor.h"
 #include "optimizer/cypher_createplan.h"
 
+/* number of plan nodes made for writing clauses, see cypher_planner() */
+int num_write_plans = 0;
+
 const CustomScanMethods cypher_create_plan_methods = {
     "Cypher Create", create_cypher_create_plan_state};
 const CustomScanMethods cypher_set_plan_methods = {
@@ -37,6 +40,8 @@ Plan *plan_cypher_create_path(PlannerInfo *root, RelOptInfo *rel,
 {
     CustomScan *cs;
     Plan *subplan = linitial(custom_plans);
+
+    num_write_plans++;
 
     cs = makeNode(CustomScan);
 
@@ -80,6 +85,8 @@ Plan *plan_cypher_set_path(PlannerInfo *root, RelOptInfo *rel,
 {
     CustomScan *cs;
     Plan *subplan = linitial(custom_plans);
+
+    num_write_plans++;
 
     cs = makeNode(CustomScan);
 
@@ -127,6 +134,8 @@ Plan *plan_cypher_delete_path(PlannerInfo *root, RelOptInfo *rel,
 {
     CustomScan *cs;
     Plan *subplan = linitial(custom_plans);
+
+    num_write_plans++;
 
     cs = makeNode(CustomScan);
 
@@ -188,6 +197,8 @@ Plan *plan_cypher_merge_path(PlannerInfo *root, RelOptInfo *rel,
 {
     CustomScan *cs;
     Plan *subplan = linitial(custom_plans);
+
+    num_write_plans++;
 
     cs = makeNode(CustomScan);
 

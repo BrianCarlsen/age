@@ -63,9 +63,9 @@ typedef struct created_path
 
 static void begin_cypher_merge(CustomScanState *node, EState *estate,
                                int eflags);
-static TupleTableSlot *exec_cypher_merge(CustomScanState *node);
+static bool process_merge_row(CustomScanState *node);
+static void finish_merge(CustomScanState *node, bool found_rows);
 static void end_cypher_merge(CustomScanState *node);
-static void rescan_cypher_merge(CustomScanState *node);
 static Datum merge_vertex(cypher_merge_custom_scan_state *css,
                           cypher_target_node *node, ListCell *next, List* list,
                           path_entry **path_array, int path_index,
@@ -75,7 +75,6 @@ static void merge_edge(cypher_merge_custom_scan_state *css,
                        ListCell *next, List *list,
                        path_entry **path_array, int path_index,
                        bool should_insert);
-static void process_simple_merge(CustomScanState *node);
 static bool check_path(cypher_merge_custom_scan_state *css,
                        TupleTableSlot *slot);
 static void process_path(cypher_merge_custom_scan_state *css,
@@ -85,9 +84,9 @@ static void mark_scan_slot_valid(TupleTableSlot *slot);
 
 const CustomExecMethods cypher_merge_exec_methods = {MERGE_SCAN_STATE_NAME,
                                                      begin_cypher_merge,
-                                                     exec_cypher_merge,
+                                                     exec_write_clause,
                                                      end_cypher_merge,
-                                                     rescan_cypher_merge,
+                                                     rescan_write_clause,
                                                      NULL, NULL, NULL, NULL,
                                                      NULL, NULL, NULL, NULL};
 
@@ -223,23 +222,6 @@ static void begin_cypher_merge(CustomScanState *node, EState *estate,
             }
         }
     }
-
-    /*
-     * Postgres does not assign the es_output_cid in queries that do
-     * not write to disk, ie: SELECT commands. We need the command id
-     * for our clauses, and we may need to initialize it. We cannot use
-     * GetCurrentCommandId because there may be other cypher clauses
-     * that have modified the command id.
-     */
-    if (estate->es_output_cid == 0)
-    {
-        estate->es_output_cid = estate->es_snapshot->curcid;
-    }
-
-    /* store the currentCommandId for this instance */
-    css->base_currentCommandId = GetCurrentCommandId(false);
-
-    Increment_Estate_CommandId(estate);
 }
 
 /*
@@ -325,57 +307,6 @@ static void process_path(cypher_merge_custom_scan_state *css,
             /* store the result */
             scantuple->tts_values[tuple_position] = result;
             scantuple->tts_isnull[tuple_position] = false;
-        }
-    }
-}
-
-/*
- * Function that handles the case where MERGE is the only clause in the query.
- */
-static void process_simple_merge(CustomScanState *node)
-{
-    cypher_merge_custom_scan_state *css =
-        (cypher_merge_custom_scan_state *)node;
-    EState *estate = css->css.ss.ps.state;
-    TupleTableSlot *slot = NULL;
-
-    /*Process the subtree first */
-    Decrement_Estate_CommandId(estate)
-    slot = ExecProcNode(node->ss.ps.lefttree);
-    Increment_Estate_CommandId(estate)
-
-    if (TupIsNull(slot))
-    {
-        ExprContext *econtext = node->ss.ps.ps_ExprContext;
-        SubqueryScanState *sss = (SubqueryScanState *)node->ss.ps.lefttree;
-
-        /* our child execution node should be a subquery */
-        Assert(IsA(sss, SubqueryScanState));
-
-        /* setup the scantuple that the process_path needs */
-        econtext->ecxt_scantuple = sss->ss.ss_ScanTupleSlot;
-        mark_tts_isnull(econtext->ecxt_scantuple);
-
-        process_path(css, NULL, true);
-
-        /* ON CREATE SET: path was just created */
-        if (css->on_create_set_info)
-        {
-            mark_scan_slot_valid(econtext->ecxt_scantuple);
-            apply_update_list(&css->css, css->on_create_set_info, &css->rel_cache);
-        }
-    }
-    else
-    {
-        /* ON MATCH SET: path already exists */
-        if (css->on_match_set_info)
-        {
-            ExprContext *econtext = node->ss.ps.ps_ExprContext;
-
-            econtext->ecxt_scantuple =
-                node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-            apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
         }
     }
 }
@@ -660,428 +591,107 @@ static path_entry **find_duplicate_path(CustomScanState *node,
 }
 
 /*
- * Function that is called mid-execution. This function will call
- * its subtree in the execution tree, and depending on the results
- * create the new path, and depending on the context of the MERGE
- * within the query pass data to the parent execution node.
+ * Process one input row.
  *
- * Returns a TupleTableSlot with the next tuple to it parent or
- * Returns NULL when MERGE has no more tuples to emit.
+ * If MERGE is the first clause, the rows are the paths that were found.
+ * Otherwise there is a row for each row of the previous clause, joined with the
+ * paths found for it, or with NULLs if there are none.
  */
-static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
+static bool process_merge_row(CustomScanState *node)
 {
     cypher_merge_custom_scan_state *css =
         (cypher_merge_custom_scan_state *)node;
-    EState *estate = css->css.ss.ps.state;
-    ExprContext *econtext = css->css.ss.ps.ps_ExprContext;
-    TupleTableSlot *slot = NULL;
-    bool terminal = CYPHER_CLAUSE_IS_TERMINAL(css->flags);
+    ExprContext *econtext = node->ss.ps.ps_ExprContext;
+    cypher_update_information *set_info = css->on_match_set_info;
 
-    /*
-     * There are three cases that dictate the flow of the execution logic.
-     *
-     * 1. MERGE is not the first clause in the cypher query.
-     * 2. MERGE is the first clause and there are no following clauses.
-     * 3. MERGE is the first clause and there are following clauses.
-     * CYPHER_CLAUSE_FLAG_PREVIOUS_CLAUSE
-     */
-    if (CYPHER_CLAUSE_HAS_PREVIOUS_CLAUSE(css->flags))
+    if (CYPHER_CLAUSE_HAS_PREVIOUS_CLAUSE(css->flags) &&
+        check_path(css, econtext->ecxt_scantuple))
     {
-        /*
-         * Case 1: MERGE is not the first clause in the cypher query.
-         *
-         * For this case, we need to process all tuples given to us by the
-         * previous clause. When we receive a tuple from the previous clause:
-         * check to see if the left lateral join found the pattern already. If
-         * it did, we don't need to create the pattern. If the lateral join did
-         * not find the whole path, create the whole path.
-         *
-         * For non-terminal MERGE, we eagerly process ALL input rows before
-         * returning any results. This ensures that all entities created by
-         * this MERGE are committed to the database before any parent plan
-         * node (such as another MERGE's lateral join) scans the tables.
-         * Without eager processing, chained MERGEs cannot see each other's
-         * changes because the parent's join scan is materialized before the
-         * child MERGE finishes all its iterations.
-         *
-         * For terminal MERGE, all tuples are processed in a single pass
-         * and NULL is returned.
-         */
+        int path_length = list_length(css->path->target_nodes);
+        path_entry **path_array = prebuild_path(node);
+        path_entry **found_path_array = find_duplicate_path(node, path_array);
 
-        /*
-         * Non-terminal: eagerly process all rows and buffer the results.
-         */
-        if (!terminal && !css->eager_buffer_filled)
+        if (found_path_array != NULL)
         {
-            css->eager_tuples = NIL;
-            css->eager_tuples_index = 0;
-
-            while (true)
-            {
-                TupleTableSlot *projected;
-                HeapTuple htup;
-
-                /* Release scratch retained by the preceding input row. */
-                ResetExprContext(econtext);
-                ResetPerTupleExprContext(estate);
-
-                /* Process the subtree first */
-                Decrement_Estate_CommandId(estate)
-                slot = ExecProcNode(node->ss.ps.lefttree);
-                Increment_Estate_CommandId(estate)
-
-                if (TupIsNull(slot))
-                {
-                    break;
-                }
-
-                /* setup the scantuple that the process_path needs */
-                econtext->ecxt_scantuple =
-                    node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-                /*
-                 * Check the subtree to see if the lateral join
-                 * representing the MERGE path found results. If not,
-                 * we need to create the path.
-                 */
-                if (check_path(css, econtext->ecxt_scantuple))
-                {
-                    path_entry **prebuilt_path_array = NULL;
-                    path_entry **found_path_array = NULL;
-                    int path_length =
-                        list_length(css->path->target_nodes);
-
-                    prebuilt_path_array = prebuild_path(node);
-
-                    found_path_array =
-                        find_duplicate_path(node, prebuilt_path_array);
-
-                    if (found_path_array)
-                    {
-                        free_path_entry_array(prebuilt_path_array,
-                                              path_length);
-                        process_path(css, found_path_array, false);
-
-                        /* ON MATCH SET: path was found as duplicate */
-                        if (css->on_match_set_info)
-                            apply_update_list(&css->css,
-                                              css->on_match_set_info,
-                                              &css->rel_cache);
-                    }
-                    else
-                    {
-                        created_path *new_path =
-                            palloc0(sizeof(created_path));
-
-                        preserve_path_properties(
-                            prebuilt_path_array, path_length,
-                            estate->es_query_cxt);
-                        new_path->next = css->created_paths_list;
-                        new_path->entry = prebuilt_path_array;
-                        css->created_paths_list = new_path;
-
-                        process_path(css, prebuilt_path_array, true);
-                        mark_scan_slot_valid(econtext->ecxt_scantuple);
-
-                        /* ON CREATE SET: path was just created */
-                        if (css->on_create_set_info)
-                            apply_update_list(&css->css,
-                                              css->on_create_set_info,
-                                              &css->rel_cache);
-                    }
-                }
-                else
-                {
-                    /* ON MATCH SET: path already existed from lateral join */
-                    if (css->on_match_set_info)
-                        apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
-                }
-
-                /* Project the result and save a copy */
-                econtext->ecxt_scantuple =
-                    ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
-                projected = ExecProject(node->ss.ps.ps_ProjInfo);
-
-                htup = ExecCopySlotHeapTuple(projected);
-                css->eager_tuples =
-                    lappend(css->eager_tuples, htup);
-            }
-
-            css->eager_buffer_filled = true;
-        }
-
-        /* Non-terminal: return the next buffered row (or NULL if empty) */
-        if (!terminal && css->eager_buffer_filled)
-        {
-            if (css->eager_tuples_index < list_length(css->eager_tuples))
-            {
-                HeapTuple htup;
-                TupleTableSlot *result_slot =
-                    node->ss.ps.ps_ResultTupleSlot;
-
-                htup = (HeapTuple)
-                    list_nth(css->eager_tuples, css->eager_tuples_index);
-                css->eager_tuples_index++;
-
-                ExecForceStoreHeapTuple(htup, result_slot, false);
-                return result_slot;
-            }
-
-            return NULL;
-        }
-
-        /*
-         * Terminal: process all tuples and return NULL.
-         */
-        do
-        {
-            /* Release scratch retained by the preceding input row. */
-            ResetExprContext(econtext);
-            ResetPerTupleExprContext(estate);
-
-            /* Process the subtree first */
-            Decrement_Estate_CommandId(estate)
-            slot = ExecProcNode(node->ss.ps.lefttree);
-            Increment_Estate_CommandId(estate)
-
-            if (TupIsNull(slot))
-            {
-                break;
-            }
-
-            /* setup the scantuple that the process_path needs */
-            econtext->ecxt_scantuple =
-                node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-
-            /*
-             * Check the subtree to see if the lateral join representing the
-             * MERGE path found results. If not, we need to create the path.
-             */
-            if (check_path(css, econtext->ecxt_scantuple))
-            {
-                path_entry **prebuilt_path_array = NULL;
-                path_entry **found_path_array = NULL;
-                int path_length = list_length(css->path->target_nodes);
-
-                prebuilt_path_array = prebuild_path(node);
-
-                found_path_array = find_duplicate_path(node,
-                                                       prebuilt_path_array);
-
-                if (found_path_array)
-                {
-                    free_path_entry_array(prebuilt_path_array, path_length);
-                    process_path(css, found_path_array, false);
-
-                    /* ON MATCH SET: path was found as duplicate */
-                    if (css->on_match_set_info)
-                        apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
-                }
-                else
-                {
-                    created_path *new_path = palloc0(sizeof(created_path));
-
-                    preserve_path_properties(prebuilt_path_array, path_length,
-                                             estate->es_query_cxt);
-                    new_path->next = css->created_paths_list;
-                    new_path->entry = prebuilt_path_array;
-                    css->created_paths_list = new_path;
-
-                    process_path(css, prebuilt_path_array, true);
-                    mark_scan_slot_valid(econtext->ecxt_scantuple);
-
-                    /* ON CREATE SET: path was just created */
-                    if (css->on_create_set_info)
-                        apply_update_list(&css->css, css->on_create_set_info, &css->rel_cache);
-                }
-            }
-            else
-            {
-                /* ON MATCH SET: path already existed from lateral join */
-                if (css->on_match_set_info)
-                    apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
-            }
-
-        } while (true);
-
-        return NULL;
-
-    }
-    else if (terminal)
-    {
-        /*
-         * Case 2: MERGE is the first clause and there are no following clauses
-         *
-         * For case 2, check to see if we found the pattern, if not create it.
-         * Return NULL in either cases, because no rows are expected.
-         */
-        process_simple_merge(node);
-
-        /*
-         * Case 2 always returns NULL the first time exec_cypher_merge is
-         * called.
-         */
-        return NULL;
-    }
-    else
-    {
-        /*
-         * Case 3: MERGE is the first clause and there are following clauses.
-         *
-         * Case three has two subcases:
-         *
-         * 1. The already path exists.
-         * 2. The path does not exist.
-         */
-
-        /*
-         * Part of Case 2.
-         *
-         * If created_new_path is marked as true. The path did not exist and
-         * MERGE created it. We have already passed that information up the
-         * execution tree, and now we tell MERGE's parents in the execution
-         * tree there is no more tuples to pass.
-         */
-        if (css->created_new_path)
-        {
-            /*
-             * If the created_new_path is set to true. Then MERGE should not
-             * have found a path, because this should only be set to true if
-             * merge found sub-case 1
-             */
-            Assert(css->found_a_path == false);
-
-            return NULL;
-        }
-
-        /*
-         * Process the subtree. The subtree will only consist of the MERGE
-         * path.
-         */
-        ResetExprContext(econtext);
-        ResetPerTupleExprContext(estate);
-        Decrement_Estate_CommandId(estate)
-        slot = ExecProcNode(node->ss.ps.lefttree);
-        Increment_Estate_CommandId(estate)
-
-        if (!TupIsNull(slot))
-        {
-            /*
-             * Part of Sub-Case 1.
-             *
-             * If we found a path, mark the found_a_path flag to true and
-             * pass the tuple to the next execution tree. When the path
-             * exists, we don't need to create/modify anything.
-             */
-            css->found_a_path = true;
-
-            /* ON MATCH SET: path already exists */
-            if (css->on_match_set_info)
-            {
-                econtext->ecxt_scantuple =
-                    node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-                apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
-            }
-
-            econtext->ecxt_scantuple = ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
-            return ExecProject(node->ss.ps.ps_ProjInfo);
-        }
-        else if (TupIsNull(slot) && css->found_a_path)
-        {
-            /*
-             * Part of Sub-Case 2.
-             *
-             * MERGE found the path(s) that already exists and we are done passing
-             * all the found path(s) up the execution tree.
-             */
-            return NULL;
+            /* an earlier row created it */
+            free_path_entry_array(path_array, path_length);
+            process_path(css, found_path_array, false);
         }
         else
         {
-            /*
-             * Part of Sub-Case 1.
-             *
-             * MERGE could not find the path in memory and the sub-node in the
-             * execution tree returned NULL. We need to create the path and
-             * pass the tuple to the next execution node. The subtrees will
-             * begin its cleanup process when there are no more tuples found.
-             * So we will need to create a TupleTableSlot and populate with the
-             * information from the newly created path that the query needs.
-             */
-            SubqueryScanState *sss = NULL;
-            econtext = node->ss.ps.ps_ExprContext;
-            sss = (SubqueryScanState *)node->ss.ps.lefttree;
+            MemoryContext query_context = node->ss.ps.state->es_query_cxt;
+            created_path *new_path = MemoryContextAllocZero(
+                query_context, sizeof(created_path));
 
-            /*
-             * Our child execution node is always a subquery. If not there
-             * is an issue.
-             */
-            Assert(IsA(sss, SubqueryScanState));
+            preserve_path_properties(path_array, path_length, query_context);
+            new_path->next = css->created_paths_list;
+            new_path->entry = path_array;
+            css->created_paths_list = new_path;
 
-            /*
-             * found_a_path should only be set to true if MERGE is following
-             * sub-case 2.
-             */
-            Assert(css->found_a_path == false);
-
-            /*
-             * This block of sub-case 1 should only be executed once. To
-             * create the single path if the path does not exist. If we find
-             * ourselves here again, the internal state of the MERGE execution
-             * node was incorrectly altered.
-             */
-            Assert(css->created_new_path == false);
-
-            /*
-             *  Postgres cleared the child tuple table slot, we need to remake
-             *  it.
-             */
-            ExecInitScanTupleSlot(estate, &sss->ss,
-                                  ExecGetResultType(sss->subplan),
-                                  &TTSOpsVirtual);
-
-            /* setup the scantuple that the process_path needs */
-            econtext->ecxt_scantuple = sss->ss.ss_ScanTupleSlot;
-
-            /*
-             * Initialize the scan tuple slot as all-null before process_path
-             * populates it with the created entities. This ensures the slot
-             * is properly set up for apply_update_list.
-             */
-            mark_tts_isnull(econtext->ecxt_scantuple);
-
-            /* create the path */
-            process_path(css, NULL, true);
-
-            /* mark the slot as valid so tts_nvalid reflects natts */
-            mark_scan_slot_valid(econtext->ecxt_scantuple);
-
-            /* ON CREATE SET: path was just created */
-            if (css->on_create_set_info)
-                apply_update_list(&css->css, css->on_create_set_info, &css->rel_cache);
-
-            /* mark the create_new_path flag to true. */
-            css->created_new_path = true;
-
-            /*
-             * make the subquery's projection scan slot be the tuple table we
-             * created and run the projection logic.
-             */
-            sss->ss.ps.ps_ProjInfo->pi_exprContext->ecxt_scantuple =
-                                                        econtext->ecxt_scantuple;
-
-            /* assign this to be our scantuple */
-            econtext->ecxt_scantuple = ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
-
-            /*
-             *  run the merge's projection logic and pass to its parent
-             *  execution node
-             */
-            return ExecProject(node->ss.ps.ps_ProjInfo);
+            process_path(css, path_array, true);
+            set_info = css->on_create_set_info;
         }
+
+        mark_scan_slot_valid(econtext->ecxt_scantuple);
     }
+
+    if (set_info != NULL)
+    {
+        /* ON MATCH SET and ON CREATE SET see what was just created */
+        CommandCounterIncrement();
+        apply_update_list(node, set_info, &css->rel_cache);
+    }
+
+    /* without anything to set or return, it is enough to know of one path */
+    return CYPHER_CLAUSE_HAS_PREVIOUS_CLAUSE(css->flags) ||
+           !css->write.terminal || css->on_match_set_info != NULL;
 }
 
+/* If MERGE is the first clause and there is no such path, create it. */
+static void finish_merge(CustomScanState *node, bool found_rows)
+{
+    cypher_merge_custom_scan_state *css =
+        (cypher_merge_custom_scan_state *)node;
+    SubqueryScanState *sss = (SubqueryScanState *)node->ss.ps.lefttree;
+    ExprContext *econtext = node->ss.ps.ps_ExprContext;
+
+    if (found_rows || CYPHER_CLAUSE_HAS_PREVIOUS_CLAUSE(css->flags))
+    {
+        return;
+    }
+
+    /* our child execution node is always a subquery */
+    if (!IsA(sss, SubqueryScanState))
+    {
+        elog(ERROR, "unexpected input of a cypher MERGE clause: node type %d",
+             (int) nodeTag(sss));
+    }
+
+    /*
+     * There is no input row to put the new path into. Make one, with NULLs for
+     * everything that process_path doesn't fill in.
+     */
+    ExecInitScanTupleSlot(node->ss.ps.state, &sss->ss,
+                          ExecGetResultType(sss->subplan), &TTSOpsVirtual);
+    econtext->ecxt_scantuple = sss->ss.ss_ScanTupleSlot;
+    mark_tts_isnull(econtext->ecxt_scantuple);
+
+    process_path(css, NULL, true);
+    mark_scan_slot_valid(econtext->ecxt_scantuple);
+
+    if (css->on_create_set_info != NULL)
+    {
+        CommandCounterIncrement();
+        apply_update_list(node, css->on_create_set_info, &css->rel_cache);
+    }
+
+    if (!css->write.terminal)
+    {
+        sss->ss.ps.ps_ProjInfo->pi_exprContext->ecxt_scantuple =
+            econtext->ecxt_scantuple;
+        emit_write_clause_row(node);
+    }
+}
 
 /*
  * Function called at the end of the execution phase to cleanup
@@ -1095,16 +705,7 @@ static void end_cypher_merge(CustomScanState *node)
     ListCell *lc = NULL;
     int path_length = list_length(path->target_nodes);
 
-    /* increment the command counter */
-    CommandCounterIncrement();
-
-    /* invalidate VLE cache if merge created anything */
-    if (css->created_new_path)
-    {
-        increment_graph_version(css->graph_oid);
-    }
-
-    ExecEndNode(node->ss.ps.lefttree);
+    end_write_clause(node);
 
     close_entity_rel_cache(&css->rel_cache);
 
@@ -1139,32 +740,6 @@ static void end_cypher_merge(CustomScanState *node)
 
         css->created_paths_list = next;
     }
-
-    /* free the eager buffer if it was used */
-    if (css->eager_tuples != NIL)
-    {
-        ListCell *lc2;
-
-        foreach(lc2, css->eager_tuples)
-        {
-            heap_freetuple((HeapTuple) lfirst(lc2));
-        }
-        list_free(css->eager_tuples);
-        css->eager_tuples = NIL;
-    }
-}
-
-/*
- * Rescan is mostly used by join execution nodes, and several others.
- * Since we are creating data here its not safe to rescan the node. Throw
- * an error and try to help the uer understand what went wrong.
- */
-static void rescan_cypher_merge(CustomScanState *node)
-{
-    ereport(ERROR,
-            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                     errmsg("cypher merge clause cannot be rescanned"),
-                     errhint("its unsafe to use joins in a query with a Cypher MERGE clause")));
 }
 
 /*
@@ -1193,14 +768,18 @@ Node *create_cypher_merge_plan_state(CustomScan *cscan)
     cypher_css->flags = merge_information->flags;
     cypher_css->merge_function_attr = merge_information->merge_function_attr;
     cypher_css->path = merge_information->path;
-    cypher_css->created_new_path = false;
-    cypher_css->found_a_path = false;
     cypher_css->graph_oid = merge_information->graph_oid;
     cypher_css->on_match_set_info = merge_information->on_match_set_info;
     cypher_css->on_create_set_info = merge_information->on_create_set_info;
 
     cypher_css->css.ss.ps.type = T_CustomScanState;
     cypher_css->css.methods = &cypher_merge_exec_methods;
+
+    cypher_css->write.clause_name = "MERGE";
+    cypher_css->write.terminal = CYPHER_CLAUSE_IS_TERMINAL(cypher_css->flags);
+    cypher_css->write.graph_oid = merge_information->graph_oid;
+    cypher_css->write.process_row = process_merge_row;
+    cypher_css->write.finish = finish_merge;
 
     return (Node *)cypher_css;
 }
@@ -1324,47 +903,12 @@ static Datum merge_vertex(cypher_merge_custom_scan_state *css,
         elemTupleSlot->tts_values[vertex_tuple_properties] = prop;
         elemTupleSlot->tts_isnull[vertex_tuple_properties] = isNull;
 
-        /*
-         * Insert the new vertex.
-         *
-         * Depending on the currentCommandId, we need to do this one of two
-         * different ways -
-         *
-         * 1) If they are equal, the currentCommandId hasn't been used for an
-         *    update, or it hasn't been incremented after being used. In either
-         *    case, we need to use the current one and then increment it so that
-         *    the following commands will have visibility of this update. Note,
-         *    it isn't our job to update the currentCommandId first and then do
-         *    this check.
-         *
-         * 2) If they are not equal, the currentCommandId has been used and/or
-         *    updated. In this case, we can't use it. Otherwise our update won't
-         *    be visible to anything that follows, until the currentCommandId is
-         *    updated again. Remember, visibility is, greater than but not equal
-         *    to, the currentCommandID used for the update. So, in this case we
-         *    need to use the original currentCommandId when begin_cypher_merge
-         *    was initiated as everything under this instance of merge needs to
-         *    be based off of that initial currentCommandId. This allows the
-         *    following command to see the updates generated by this instance of
-         *    merge.
-         */
-        if (should_insert &&
-            css->base_currentCommandId == GetCurrentCommandId(false))
+        if (should_insert)
         {
             insert_entity_tuple(resultRelInfo, elemTupleSlot, estate);
 
-            /*
-             * Increment the currentCommandId since we processed an update. We
-             * don't want to do this outside of this block because we don't want
-             * to inadvertently or unnecessarily update the commandCounterId of
-             * another command.
-             */
+            /* make it visible to the rest of this clause */
             CommandCounterIncrement();
-        }
-        else if (should_insert)
-        {
-            insert_entity_tuple_cid(resultRelInfo, elemTupleSlot, estate,
-                                    css->base_currentCommandId);
         }
 
         /* restore the old result relation info */
@@ -1672,47 +1216,12 @@ static void merge_edge(cypher_merge_custom_scan_state *css,
     elemTupleSlot->tts_values[edge_tuple_properties] = prop;
     elemTupleSlot->tts_isnull[edge_tuple_properties] = isNull;
 
-    /*
-     * Insert the new edge.
-     *
-     * Depending on the currentCommandId, we need to do this one of two
-     * different ways -
-     *
-     * 1) If they are equal, the currentCommandId hasn't been used for an
-     *    update, or it hasn't been incremented after being used. In either
-     *    case, we need to use the current one and then increment it so that
-     *    the following commands will have visibility of this update. Note,
-     *    it isn't our job to update the currentCommandId first and then do
-     *    this check.
-     *
-     * 2) If they are not equal, the currentCommandId has been used and/or
-     *    updated. In this case, we can't use it. Otherwise our update won't
-     *    be visible to anything that follows, until the currentCommandId is
-     *    updated again. Remember, visibility is, greater than but not equal
-     *    to, the currentCommandID used for the update. So, in this case we
-     *    need to use the original currentCommandId when begin_cypher_merge
-     *    was initiated as everything under this instance of merge needs to
-     *    be based off of that initial currentCommandId. This allows the
-     *    following command to see the updates generated by this instance of
-     *    merge.
-     */
-    if (should_insert &&
-        css->base_currentCommandId == GetCurrentCommandId(false))
+    if (should_insert)
     {
         insert_entity_tuple(resultRelInfo, elemTupleSlot, estate);
 
-        /*
-         * Increment the currentCommandId since we processed an update. We
-         * don't want to do this outside of this block because we don't want
-         * to inadvertently or unnecessarily update the commandCounterId of
-         * another command.
-         */
+        /* make it visible to the rest of this clause */
         CommandCounterIncrement();
-    }
-    else if (should_insert)
-    {
-        insert_entity_tuple_cid(resultRelInfo, elemTupleSlot, estate,
-                                    css->base_currentCommandId);
     }
 
     /* restore the old result relation info */

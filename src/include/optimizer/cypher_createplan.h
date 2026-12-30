@@ -22,6 +22,8 @@
 
 #include "nodes/extensible.h"
 
+extern int num_write_plans;
+
 Plan *plan_cypher_create_path(PlannerInfo *root, RelOptInfo *rel,
                               CustomPath *best_path, List *tlist,
                               List *clauses, List *custom_plans);
