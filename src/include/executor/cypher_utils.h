@@ -65,6 +65,7 @@ typedef struct cypher_set_custom_scan_state
     CustomScan *cs;
     cypher_update_information *set_list;
     int flags;
+    HTAB *rel_cache;                /* labels opened by apply_update_list */
 } cypher_set_custom_scan_state;
 
 typedef struct cypher_delete_custom_scan_state
@@ -113,11 +114,25 @@ typedef struct cypher_merge_custom_scan_state
     bool eager_buffer_filled;
     cypher_update_information *on_match_set_info;   /* NULL if not specified */
     cypher_update_information *on_create_set_info;   /* NULL if not specified */
+    HTAB *rel_cache;                /* labels opened by apply_update_list */
 } cypher_merge_custom_scan_state;
+
+/* A label opened for SET/REMOVE/MERGE SET until the end of the statement */
+typedef struct EntityRelCacheEntry
+{
+    char label_name[NAMEDATALEN];   /* hash key */
+    ResultRelInfo *resultRelInfo;   /* relation with its open indexes */
+    Oid index_oid;                  /* usable index on id, if any */
+    bool rls_enabled;
+    List *qualExprs;                /* USING policies for UPDATE */
+    TupleTableSlot *rls_slot;       /* slot for old tuple (RLS check) */
+} EntityRelCacheEntry;
 
 /* Reusable SET logic callable from MERGE executor */
 void apply_update_list(CustomScanState *node,
-                       cypher_update_information *set_info);
+                       cypher_update_information *set_info,
+                       HTAB **rel_cache);
+void close_entity_rel_cache(HTAB **cache);
 
 void clear_entity_slot(TupleTableSlot *elemTupleSlot);
 TupleTableSlot *populate_vertex_tts(TupleTableSlot *elemTupleSlot,

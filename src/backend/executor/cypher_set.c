@@ -410,12 +410,127 @@ static void update_all_paths(CustomScanState *node, graphid id,
 }
 
 /*
+ * Return the statement-lifetime state for a label, opening it on first use.
+ *
+ * Like PostgreSQL's ModifyTable, keep one ResultRelInfo per target relation
+ * open until the end of the statement. The index expression and predicate
+ * states that ExecInsertIndexTuples() compiles always live in es_query_cxt and
+ * are only reachable through this ResultRelInfo. Building a new one for every
+ * row would compile them again and retain a copy per row and index.
+ */
+static EntityRelCacheEntry *get_entity_rel(HTAB **cache, CustomScanState *node,
+                                           char *graph_name, char *label_name)
+{
+    EState *estate = node->ss.ps.state;
+    EntityRelCacheEntry *entry;
+    ResultRelInfo *resultRelInfo;
+    TupleConstr *constr;
+    Relation rel;
+    MemoryContext old_context;
+    bool found;
+
+    if (*cache == NULL)
+    {
+        HASHCTL hashctl;
+
+        MemSet(&hashctl, 0, sizeof(hashctl));
+        hashctl.keysize = NAMEDATALEN;
+        hashctl.entrysize = sizeof(EntityRelCacheEntry);
+        hashctl.hcxt = estate->es_query_cxt;
+        *cache = hash_create("update_entity_rel_cache", 8, &hashctl,
+                             HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+    }
+
+    entry = hash_search(*cache, label_name, HASH_ENTER, &found);
+    if (found)
+    {
+        return entry;
+    }
+
+    entry->resultRelInfo = NULL;
+    entry->index_oid = InvalidOid;
+    entry->rls_enabled = false;
+    entry->qualExprs = NIL;
+    entry->rls_slot = NULL;
+
+    /* everything below has to survive until close_entity_rel_cache() */
+    old_context = MemoryContextSwitchTo(estate->es_query_cxt);
+
+    resultRelInfo = create_entity_result_rel_info(estate, graph_name,
+                                                  label_name);
+    rel = resultRelInfo->ri_RelationDesc;
+
+    /*
+     * Initialize generated-column state here, in the query context. Otherwise
+     * init_result_rel_info_generated() would attach per-row memory to this
+     * long-lived ResultRelInfo.
+     */
+    constr = RelationGetDescr(rel)->constr;
+    if (constr != NULL &&
+        (constr->has_generated_stored || constr->has_generated_virtual))
+    {
+        ExecInitGenerated(resultRelInfo, estate, CMD_UPDATE);
+    }
+
+    /* Check if there is a valid index on the 'id' column */
+    entry->index_oid = find_usable_btree_index_for_attr(rel, 1);
+
+    /* Setup RLS policies if RLS is enabled */
+    if (check_enable_rls(RelationGetRelid(rel), InvalidOid, true) ==
+        RLS_ENABLED)
+    {
+        setup_wcos(resultRelInfo, estate, node, CMD_UPDATE);
+        entry->qualExprs = setup_security_quals(resultRelInfo, estate, node,
+                                                CMD_UPDATE);
+        entry->rls_slot = MakeSingleTupleTableSlot(RelationGetDescr(rel),
+                                                   &TTSOpsHeapTuple);
+        entry->rls_enabled = true;
+    }
+
+    entry->resultRelInfo = resultRelInfo;
+
+    MemoryContextSwitchTo(old_context);
+
+    return entry;
+}
+
+/* Close every label opened by get_entity_rel(). */
+void close_entity_rel_cache(HTAB **cache)
+{
+    HASH_SEQ_STATUS seq;
+    EntityRelCacheEntry *entry;
+
+    if (*cache == NULL)
+    {
+        return;
+    }
+
+    hash_seq_init(&seq, *cache);
+    while ((entry = hash_seq_search(&seq)) != NULL)
+    {
+        if (entry->rls_slot != NULL)
+        {
+            ExecDropSingleTupleTableSlot(entry->rls_slot);
+        }
+        if (entry->resultRelInfo != NULL)
+        {
+            destroy_entity_result_rel_info(entry->resultRelInfo);
+        }
+    }
+
+    hash_destroy(*cache);
+    *cache = NULL;
+}
+
+/*
  * Core SET logic that can be called from any executor (SET, MERGE, etc.).
  * Takes the CustomScanState for expression context and a
- * cypher_update_information describing which properties to set.
+ * cypher_update_information describing which properties to set. The caller owns
+ * rel_cache and releases it with close_entity_rel_cache() when its node ends.
  */
 void apply_update_list(CustomScanState *node,
-                       cypher_update_information *set_info)
+                       cypher_update_information *set_info,
+                       HTAB **rel_cache)
 {
     ExprContext *econtext = node->ss.ps.ps_ExprContext;
     TupleTableSlot *scanTupleSlot = econtext->ecxt_scantuple;
@@ -423,10 +538,6 @@ void apply_update_list(CustomScanState *node,
     EState *estate = node->ss.ps.state;
     int *luindex = NULL;
     int lidx = 0;
-    HTAB *qual_cache = NULL;
-    HASHCTL hashctl;
-    HTAB *index_cache = NULL;
-    HASHCTL idx_hashctl;
     MemoryContext old_context;
 
     /* Allocate transient update state in the per-tuple context. */
@@ -434,21 +545,6 @@ void apply_update_list(CustomScanState *node,
 
     /* allocate an array to hold the last update index of each 'entity' */
     luindex = palloc0(sizeof(int) * scanTupleSlot->tts_nvalid);
-
-    /* Hash table for caching compiled security quals per label */
-    MemSet(&hashctl, 0, sizeof(hashctl));
-    hashctl.keysize = sizeof(Oid);
-    hashctl.entrysize = sizeof(RLSCacheEntry);
-    hashctl.hcxt = CurrentMemoryContext;
-    qual_cache = hash_create("update_qual_cache", 8, &hashctl,
-                             HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-
-    MemSet(&idx_hashctl, 0, sizeof(idx_hashctl));
-    idx_hashctl.keysize = sizeof(Oid);
-    idx_hashctl.entrysize = sizeof(IndexCacheEntry);
-    idx_hashctl.hcxt = CurrentMemoryContext;
-    index_cache = hash_create("update_index_cache", 8, &idx_hashctl,
-                              HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
     /*
      * Iterate through the SET items list and store the loop index of each
@@ -496,9 +592,7 @@ void apply_update_list(CustomScanState *node,
         int cid;
         Oid index_oid = InvalidOid;
         Relation rel;
-        Oid relid;
-        IndexCacheEntry *idx_entry;
-        bool found_idx_entry;
+        EntityRelCacheEntry *rel_entry;
 
         update_item = (cypher_update_item *)lfirst(lc);
 
@@ -627,57 +721,16 @@ void apply_update_list(CustomScanState *node,
             }
         }
 
-        resultRelInfo = create_entity_result_rel_info(
-            estate, set_info->graph_name, label_name);
-
+        rel_entry = get_entity_rel(rel_cache, node, set_info->graph_name,
+                                   label_name);
+        resultRelInfo = rel_entry->resultRelInfo;
         rel = resultRelInfo->ri_RelationDesc;
-        relid = RelationGetRelid(rel);
-
-        idx_entry = hash_search(index_cache, &relid, HASH_ENTER, &found_idx_entry);
-        if (!found_idx_entry)
-        {
-            /*  Check if there is a valid  index on the 'id' column */
-            idx_entry->index_oid = find_usable_btree_index_for_attr(rel, 1);
-        }
-        index_oid = idx_entry->index_oid;
+        index_oid = rel_entry->index_oid;
 
         /* Do not accumulate per-row slots in estate->es_tupleTable. */
         slot = MakeSingleTupleTableSlot(
             RelationGetDescr(resultRelInfo->ri_RelationDesc),
             &TTSOpsHeapTuple);
-
-        /* Setup RLS policies if RLS is enabled */
-        if (check_enable_rls(resultRelInfo->ri_RelationDesc->rd_id,
-                             InvalidOid, true) == RLS_ENABLED)
-        {
-            RLSCacheEntry *entry;
-            bool found;
-
-            /* Get cached RLS state for this label, or set it up */
-            entry = hash_search(qual_cache, &relid, HASH_ENTER, &found);
-            if (!found)
-            {
-                /* Setup WITH CHECK policies */
-                setup_wcos(resultRelInfo, estate, node, CMD_UPDATE);
-                entry->withCheckOptions = resultRelInfo->ri_WithCheckOptions;
-                entry->withCheckOptionExprs = resultRelInfo->ri_WithCheckOptionExprs;
-
-                /* Setup security quals */
-                entry->qualExprs = setup_security_quals(resultRelInfo, estate,
-                                                        node, CMD_UPDATE);
-
-                /* The per-row RLS cache owns this standalone slot. */
-                entry->slot = MakeSingleTupleTableSlot(
-                    RelationGetDescr(resultRelInfo->ri_RelationDesc),
-                    &TTSOpsHeapTuple);
-            }
-            else
-            {
-                /* Use cached WCOs */
-                resultRelInfo->ri_WithCheckOptions = entry->withCheckOptions;
-                resultRelInfo->ri_WithCheckOptionExprs = entry->withCheckOptionExprs;
-            }
-        }
 
         /*
          *  Now that we have the updated properties, create a either a vertex or
@@ -765,24 +818,12 @@ void apply_update_list(CustomScanState *node,
                         HeapTuple original_tuple = heap_tuple;
                         
                         /* Check RLS security quals (USING policy) before update */
-                        if (check_enable_rls(relid, InvalidOid, true) == RLS_ENABLED)
+                        if (rel_entry->rls_enabled)
                         {
-                            RLSCacheEntry *entry;
-
-                            /* Entry was already created earlier when setting up WCOs */
-                            entry = hash_search(qual_cache, &relid, HASH_FIND, NULL);
-                            if (!entry)
-                            {
-                                ereport(ERROR,
-                                        (errcode(ERRCODE_INTERNAL_ERROR),
-                                        errmsg("missing RLS cache entry for relation %u",
-                                                relid)));
-                            }
-
-                            ExecStoreHeapTuple(heap_tuple, entry->slot, false);
-                            should_update = check_security_quals(entry->qualExprs,
-                                                                entry->slot,
-                                                                econtext);
+                            ExecStoreHeapTuple(heap_tuple, rel_entry->rls_slot,
+                                               false);
+                            should_update = check_security_quals(
+                                rel_entry->qualExprs, rel_entry->rls_slot, econtext);
                         }
 
                         /* Silently skip if USING policy filters out this row */
@@ -829,24 +870,12 @@ void apply_update_list(CustomScanState *node,
                     bool should_update = true;
 
                     /* Check RLS security quals (USING policy) before update */
-                    if (check_enable_rls(relid, InvalidOid, true) == RLS_ENABLED)
+                    if (rel_entry->rls_enabled)
                     {
-                        RLSCacheEntry *entry;
-
-                        /* Entry was already created earlier when setting up WCOs */
-                        entry = hash_search(qual_cache, &relid, HASH_FIND, NULL);
-                        if (!entry)
-                        {
-                            ereport(ERROR,
-                                    (errcode(ERRCODE_INTERNAL_ERROR),
-                                    errmsg("missing RLS cache entry for relation %u",
-                                            relid)));
-                        }
-
-                        ExecStoreHeapTuple(heap_tuple, entry->slot, false);
-                        should_update = check_security_quals(entry->qualExprs,
-                                                            entry->slot,
-                                                            econtext);
+                        ExecStoreHeapTuple(heap_tuple, rel_entry->rls_slot,
+                                           false);
+                        should_update = check_security_quals(
+                            rel_entry->qualExprs, rel_entry->rls_slot, econtext);
                     }
 
                     /* Silently skip if USING policy filters out this row */
@@ -863,32 +892,10 @@ void apply_update_list(CustomScanState *node,
 
         estate->es_snapshot->curcid = cid;
         ExecDropSingleTupleTableSlot(slot);
-        /* close relation */        
-        ExecCloseIndices(resultRelInfo);
-        table_close(resultRelInfo->ri_RelationDesc, RowExclusiveLock);
 
         /* increment loop index */
         lidx++;
     }
-
-    /* Release standalone RLS slots before destroying their owning cache. */
-    {
-        HASH_SEQ_STATUS seq;
-        RLSCacheEntry *entry;
-
-        hash_seq_init(&seq, qual_cache);
-        while ((entry = (RLSCacheEntry *)hash_seq_search(&seq)) != NULL)
-        {
-            if (entry->slot != NULL)
-            {
-                ExecDropSingleTupleTableSlot(entry->slot);
-            }
-        }
-    }
-
-    /* Clean up the cache */
-    hash_destroy(qual_cache);
-    hash_destroy(index_cache);
 
     /* free our lookup array */
     pfree_if_not_null(luindex);
@@ -900,7 +907,7 @@ static void process_update_list(CustomScanState *node)
 {
     cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
 
-    apply_update_list(node, css->set_list);
+    apply_update_list(node, css->set_list, &css->rel_cache);
 }
 
 static TupleTableSlot *exec_cypher_set(CustomScanState *node)
@@ -963,6 +970,10 @@ static TupleTableSlot *exec_cypher_set(CustomScanState *node)
 
 static void end_cypher_set(CustomScanState *node)
 {
+    cypher_set_custom_scan_state *css = (cypher_set_custom_scan_state *)node;
+
+    close_entity_rel_cache(&css->rel_cache);
+
     ExecEndNode(node->ss.ps.lefttree);
 }
 

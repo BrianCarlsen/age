@@ -553,5 +553,59 @@ SELECT drop_graph('issue_1634', true);
 SELECT drop_graph('issue_1884', true);
 
 --
+-- SET keeps each label open for the whole statement. Update several labels in
+-- one statement, through expression and partial indexes, and check that the
+-- indexes agree with the table afterwards.
+--
+SELECT create_graph('set_rel_cache');
+SELECT * FROM cypher('set_rel_cache', $$
+    UNWIND range(1, 50) AS i CREATE (:A {i: i}), (:B {i: i})
+$$) AS (a agtype);
+CREATE INDEX a_v_idx ON set_rel_cache."A"
+    (agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]));
+CREATE INDEX a_v_partial_idx ON set_rel_cache."A"
+    (agtype_access_operator(VARIADIC ARRAY[properties, '"i"'::agtype]))
+    WHERE agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]) IS NOT NULL;
+CREATE INDEX b_v_idx ON set_rel_cache."B"
+    (agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]));
+ALTER TABLE set_rel_cache."B" ADD COLUMN i_gen agtype GENERATED ALWAYS AS
+    (agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype])) STORED;
+-- two items for one entity, two labels per row
+SELECT * FROM cypher('set_rel_cache', $$
+    MATCH (a:A), (b:B) WHERE a.i = b.i
+    SET a.v = a.i % 5, a.w = 1, b.v = b.i % 2
+    RETURN count(*)
+$$) AS (c agtype);
+-- terminal SET, both labels through one variable
+SELECT * FROM cypher('set_rel_cache', $$
+    MATCH (n) WHERE n.i > 40 SET n.v = 9
+$$) AS (a agtype);
+-- MERGE uses the same update path for existing and new vertices
+SELECT * FROM cypher('set_rel_cache', $$
+    UNWIND range(46, 55) AS i MERGE (n:A {i: i})
+    ON CREATE SET n.v = 100 ON MATCH SET n.v = 200
+$$) AS (a agtype);
+SET enable_seqscan = off;
+SELECT properties->'"v"'::agtype AS v, count(*) FROM set_rel_cache."A"
+    WHERE agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]) IS NOT NULL
+    GROUP BY 1 ORDER BY 1;
+SELECT count(*) FROM set_rel_cache."A"
+    WHERE agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]) = '200'::agtype;
+SELECT count(*) FROM set_rel_cache."B"
+    WHERE agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]) = '9'::agtype;
+RESET enable_seqscan;
+SELECT i_gen, count(*) FROM set_rel_cache."B" GROUP BY 1 ORDER BY 1;
+-- an error in the middle of the statement releases the open labels
+ALTER TABLE set_rel_cache."A" ADD CONSTRAINT v_limit CHECK
+    (agtype_access_operator(VARIADIC ARRAY[properties, '"v"'::agtype]) < '500'::agtype);
+SELECT * FROM cypher('set_rel_cache', $$
+    MATCH (a:A) SET a.v = CASE WHEN a.i = 20 THEN 500 ELSE 3 END
+$$) AS (a agtype);
+SELECT * FROM cypher('set_rel_cache', $$
+    MATCH (a:A) WHERE a.v = 3 RETURN count(a)
+$$) AS (c agtype);
+SELECT drop_graph('set_rel_cache', true);
+
+--
 -- End
 --

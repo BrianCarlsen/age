@@ -362,7 +362,7 @@ static void process_simple_merge(CustomScanState *node)
         if (css->on_create_set_info)
         {
             mark_scan_slot_valid(econtext->ecxt_scantuple);
-            apply_update_list(&css->css, css->on_create_set_info);
+            apply_update_list(&css->css, css->on_create_set_info, &css->rel_cache);
         }
     }
     else
@@ -375,7 +375,7 @@ static void process_simple_merge(CustomScanState *node)
             econtext->ecxt_scantuple =
                 node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
 
-            apply_update_list(&css->css, css->on_match_set_info);
+            apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
         }
     }
 }
@@ -765,7 +765,8 @@ static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
                         /* ON MATCH SET: path was found as duplicate */
                         if (css->on_match_set_info)
                             apply_update_list(&css->css,
-                                              css->on_match_set_info);
+                                              css->on_match_set_info,
+                                              &css->rel_cache);
                     }
                     else
                     {
@@ -785,14 +786,15 @@ static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
                         /* ON CREATE SET: path was just created */
                         if (css->on_create_set_info)
                             apply_update_list(&css->css,
-                                              css->on_create_set_info);
+                                              css->on_create_set_info,
+                                              &css->rel_cache);
                     }
                 }
                 else
                 {
                     /* ON MATCH SET: path already existed from lateral join */
                     if (css->on_match_set_info)
-                        apply_update_list(&css->css, css->on_match_set_info);
+                        apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
                 }
 
                 /* Project the result and save a copy */
@@ -873,7 +875,7 @@ static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
 
                     /* ON MATCH SET: path was found as duplicate */
                     if (css->on_match_set_info)
-                        apply_update_list(&css->css, css->on_match_set_info);
+                        apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
                 }
                 else
                 {
@@ -890,14 +892,14 @@ static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
 
                     /* ON CREATE SET: path was just created */
                     if (css->on_create_set_info)
-                        apply_update_list(&css->css, css->on_create_set_info);
+                        apply_update_list(&css->css, css->on_create_set_info, &css->rel_cache);
                 }
             }
             else
             {
                 /* ON MATCH SET: path already existed from lateral join */
                 if (css->on_match_set_info)
-                    apply_update_list(&css->css, css->on_match_set_info);
+                    apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
             }
 
         } while (true);
@@ -978,7 +980,7 @@ static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
             {
                 econtext->ecxt_scantuple =
                     node->ss.ps.lefttree->ps_ProjInfo->pi_exprContext->ecxt_scantuple;
-                apply_update_list(&css->css, css->on_match_set_info);
+                apply_update_list(&css->css, css->on_match_set_info, &css->rel_cache);
             }
 
             econtext->ecxt_scantuple = ExecProject(node->ss.ps.lefttree->ps_ProjInfo);
@@ -1056,7 +1058,7 @@ static TupleTableSlot *exec_cypher_merge(CustomScanState *node)
 
             /* ON CREATE SET: path was just created */
             if (css->on_create_set_info)
-                apply_update_list(&css->css, css->on_create_set_info);
+                apply_update_list(&css->css, css->on_create_set_info, &css->rel_cache);
 
             /* mark the create_new_path flag to true. */
             css->created_new_path = true;
@@ -1103,6 +1105,8 @@ static void end_cypher_merge(CustomScanState *node)
     }
 
     ExecEndNode(node->ss.ps.lefttree);
+
+    close_entity_rel_cache(&css->rel_cache);
 
     foreach (lc, path->target_nodes)
     {
