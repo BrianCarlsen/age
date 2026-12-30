@@ -23,6 +23,7 @@
 #include "utils/ag_guc.h"
 
 bool age_enable_containment = true;
+bool age_vle_on_demand = true;
 
 /*
  * Defines AGE's custom configuration parameters.
@@ -38,6 +39,16 @@ void define_config_params(void)
                              &age_enable_containment,
                              true,
                              PGC_SUSET,
+                             0,
+                             NULL,
+                             NULL,
+                             NULL);
+    DefineCustomBoolVariable("age.vle_on_demand",
+                             "Read only the reached part of the graph for variable length relationships with a known start vertex.",
+                             NULL,
+                             &age_vle_on_demand,
+                             true,
+                             PGC_USERSET,
                              0,
                              NULL,
                              NULL,

@@ -74,12 +74,14 @@
 #include "catalog/ag_graph.h"
 #include "catalog/ag_label.h"
 #include "nodes/cypher_nodes.h"
+#include "utils/ag_guc.h"
 
 /* defines */
 #define GET_GRAPHID_ARRAY_FROM_CONTAINER(vpc) \
             (graphid *) (&vpc->graphid_array_data)
 #define EDGE_STATE_HTAB_NAME "Edge state "
 #define EDGE_STATE_HTAB_INITIAL_SIZE 100000
+#define PARTIAL_EDGE_STATE_HTAB_INITIAL_SIZE 64
 #define EXISTS_HTAB_NAME "known edges"
 #define EXISTS_HTAB_NAME_INITIAL_SIZE 1000
 #define MAXIMUM_NUMBER_OF_CACHED_LOCAL_CONTEXTS 5
@@ -134,6 +136,8 @@ typedef struct VLE_local_context
     bool use_cache;                /* are we using VLE_local_context cache */
     struct VLE_local_context *next;  /* the next chained VLE_local_context */
     bool is_dirty;                 /* is this VLE context reusable */
+    bool partial;                  /* ggctx is a partial context */
+    uint32 generation;             /* generation of the partial context */
 } VLE_local_context;
 
 /*
@@ -394,10 +398,14 @@ static void create_VLE_local_state_hashtable(VLE_local_context *vlelctx)
     edge_state_ctl.keysize = sizeof(int64);
     edge_state_ctl.entrysize = sizeof(edge_state_entry);
     edge_state_ctl.hash = graphid_hash;
+    edge_state_ctl.hcxt = CurrentMemoryContext;
     vlelctx->edge_state_hashtable = hash_create(eshn,
+                                                vlelctx->partial ?
+                                                PARTIAL_EDGE_STATE_HTAB_INITIAL_SIZE :
                                                 EDGE_STATE_HTAB_INITIAL_SIZE,
                                                 &edge_state_ctl,
-                                                HASH_ELEM | HASH_FUNCTION);
+                                                HASH_ELEM | HASH_FUNCTION |
+                                                HASH_CONTEXT);
     pfree_if_not_null(eshn);
 }
 
@@ -622,6 +630,74 @@ static void load_initial_dfs_stacks(VLE_local_context *vlelctx)
 }
 
 /*
+ * Get the partial graph context for this call of age_vle, or NULL if the whole
+ * graph is needed: when no start vertex is given, when an index is missing, or
+ * when age.vle_on_demand is off.
+ */
+static GRAPH_global_context *get_partial_context(FunctionCallInfo fcinfo,
+                                                 int64 vle_grammar_node_id)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    agtype_value *agtv_temp = NULL;
+    char *graph_name = NULL;
+    char *edge_label_name = NULL;
+    cypher_rel_dir direction;
+
+    if (!age_vle_on_demand ||
+        PG_ARGISNULL(1) || is_agtype_null(AG_GET_ARG_AGTYPE_P(1)) ||
+        rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) ||
+        rsinfo->econtext == NULL)
+    {
+        return NULL;
+    }
+
+    agtv_temp = get_agtype_value("age_vle", AG_GET_ARG_AGTYPE_P(0),
+                                 AGTV_STRING, true);
+    graph_name = pnstrdup(agtv_temp->val.string.val,
+                          agtv_temp->val.string.len);
+
+    agtv_temp = get_agtype_value("age_vle", AG_GET_ARG_AGTYPE_P(3),
+                                 AGTV_EDGE, true);
+    agtv_temp = GET_AGTYPE_VALUE_OBJECT_VALUE(agtv_temp, "label");
+    if (agtv_temp->type == AGTV_STRING && agtv_temp->val.string.len != 0)
+    {
+        edge_label_name = pnstrdup(agtv_temp->val.string.val,
+                                   agtv_temp->val.string.len);
+    }
+
+    agtv_temp = get_agtype_value("age_vle", AG_GET_ARG_AGTYPE_P(6),
+                                 AGTV_INTEGER, true);
+    direction = agtv_temp->val.int_value;
+
+    return acquire_partial_GRAPH_context(
+        graph_name, get_graph_oid(graph_name),
+        rsinfo->econtext->ecxt_per_query_memory, vle_grammar_node_id,
+        edge_label_name, direction != CYPHER_REL_DIR_LEFT,
+        direction != CYPHER_REL_DIR_RIGHT);
+}
+
+/*
+ * Get the local context that an earlier evaluation of the same traversal left
+ * with its partial graph context. What it knows about edges is only valid for
+ * the generation it was built for.
+ */
+static VLE_local_context *get_partial_local_context(GRAPH_global_context *ggctx)
+{
+    VLE_local_context *vlelctx = get_partial_GRAPH_state(ggctx);
+
+    if (vlelctx != NULL &&
+        (vlelctx->is_dirty ||
+         vlelctx->generation != get_partial_GRAPH_generation(ggctx)))
+    {
+        set_partial_GRAPH_state(ggctx, NULL);
+        free_VLE_local_context(vlelctx);
+        vlelctx = NULL;
+    }
+
+    return vlelctx;
+}
+
+/*
  * Helper function to build the local VLE context. This is also the point
  * where, if necessary, the global GRAPH contexts are created and freed.
  */
@@ -637,6 +713,7 @@ static VLE_local_context *build_local_vle_context(FunctionCallInfo fcinfo,
     Datum d_edge_property_constraint = 0;
     char *graph_name = NULL;
     Oid graph_oid = InvalidOid;
+    GRAPH_global_context *partial_ggctx = NULL;
     int64 vle_grammar_node_id = 0;
     bool use_cache = false;
 
@@ -655,8 +732,31 @@ static VLE_local_context *build_local_vle_context(FunctionCallInfo fcinfo,
         use_cache = true;
     }
 
+    /*
+     * In a call generated for a MATCH, a start vertex that is NULL but not
+     * constant comes from an OPTIONAL MATCH without a result. The start_id of a
+     * path never equals NULL, so there is nothing to find. A constant NULL
+     * means that the pattern has no start vertex at all.
+     */
+    if (use_cache && age_vle_on_demand &&
+        (PG_ARGISNULL(1) || is_agtype_null(AG_GET_ARG_AGTYPE_P(1))) &&
+        !get_fn_expr_arg_stable(fcinfo->flinfo, 1))
+    {
+        return NULL;
+    }
+
+    /* read only what the traversal reaches, if possible */
+    partial_ggctx = get_partial_context(fcinfo, vle_grammar_node_id);
+
     /* fetch the VLE_local_context if it is cached */
-    vlelctx = get_cached_VLE_local_context(vle_grammar_node_id);
+    if (partial_ggctx != NULL)
+    {
+        vlelctx = use_cache ? get_partial_local_context(partial_ggctx) : NULL;
+    }
+    else
+    {
+        vlelctx = get_cached_VLE_local_context(vle_grammar_node_id);
+    }
 
     /* if we are caching VLE_local_contexts and this grammar node is cached */
     if (use_cache && vlelctx != NULL)
@@ -737,10 +837,15 @@ static VLE_local_context *build_local_vle_context(FunctionCallInfo fcinfo,
 
     /*
      * If we are going to cache this context, we need to use TopMemoryContext
-     * to save the contents of the context. Otherwise, we just use a regular
-     * context for SRFs
+     * to save the contents of the context. With a partial graph context it is
+     * cached for the rest of the query, in the memory of the graph context.
+     * Otherwise, we just use a regular context for SRFs
      */
-    if (use_cache == true)
+    if (use_cache && partial_ggctx != NULL)
+    {
+        oldctx = MemoryContextSwitchTo(get_partial_GRAPH_mcxt(partial_ggctx));
+    }
+    else if (use_cache == true)
     {
         oldctx = MemoryContextSwitchTo(TopMemoryContext);
     }
@@ -761,10 +866,17 @@ static VLE_local_context *build_local_vle_context(FunctionCallInfo fcinfo,
      * Create or retrieve the GRAPH global context for this graph. This function
      * will also purge off invalidated contexts.
     */
-    ggctx = manage_GRAPH_global_contexts(graph_name, graph_oid);
+    ggctx = partial_ggctx != NULL ? partial_ggctx :
+            manage_GRAPH_global_contexts(graph_name, graph_oid);
 
     /* allocate and initialize local VLE context */
     vlelctx = palloc0(sizeof(VLE_local_context));
+
+    if (partial_ggctx != NULL)
+    {
+        vlelctx->partial = true;
+        vlelctx->generation = get_partial_GRAPH_generation(partial_ggctx);
+    }
 
     /* store the cache usage */
     vlelctx->use_cache = use_cache;
@@ -786,7 +898,7 @@ static VLE_local_context *build_local_vle_context(FunctionCallInfo fcinfo,
     vlelctx->next_vertex = peek_stack_head(get_graph_vertices(ggctx));
 
     /* if there isn't one, the graph is empty */
-    if (vlelctx->next_vertex == NULL)
+    if (vlelctx->next_vertex == NULL && !vlelctx->partial)
     {
         elog(ERROR, "age_vle: empty graph");
     }
@@ -936,7 +1048,11 @@ static VLE_local_context *build_local_vle_context(FunctionCallInfo fcinfo,
     vlelctx->is_dirty = true;
 
     /* if this is to be cached, cache it */
-    if (use_cache == true)
+    if (use_cache && partial_ggctx != NULL)
+    {
+        set_partial_GRAPH_state(partial_ggctx, vlelctx);
+    }
+    else if (use_cache == true)
     {
         cache_VLE_local_context(vlelctx);
     }
@@ -1393,6 +1509,9 @@ static void add_valid_vertex_edges(VLE_local_context *vlelctx,
         elog(ERROR, "add_valid_vertex_edges: no vertex found");
     }
 
+    /* make sure we have its edges, before looking up any edge entries */
+    expand_vertex_entry(vlelctx->ggctx, ve);
+
     /* point to stacks */
     vertex_stack = vlelctx->dfs_vertex_stack;
     edge_stack = vlelctx->dfs_edge_stack;
@@ -1754,14 +1873,13 @@ static agtype_value *build_edge_list(VLE_path_container *vpc)
     /* get the graph_oid */
     graph_oid = vpc->graph_oid;
 
-    /* get the GRAPH global context for this graph */
-    ggctx = find_GRAPH_global_context(graph_oid);
-    /* verify we got a global context */
-    Assert(ggctx != NULL);
-
     /* get the graphid_array and size */
     graphid_array = GET_GRAPHID_ARRAY_FROM_CONTAINER(vpc);
     graphid_array_size = vpc->graphid_array_size;
+
+    /* get a GRAPH context that holds this path */
+    ggctx = find_GRAPH_context_for_path(graph_oid, graphid_array,
+                                        graphid_array_size);
 
     /* initialize our agtype array */
     MemSet(&edges_result, 0, sizeof(agtype_in_state));
@@ -1818,14 +1936,13 @@ static agtype_value *build_path(VLE_path_container *vpc)
     /* get the graph_oid */
     graph_oid = vpc->graph_oid;
 
-    /* get the GRAPH global context for this graph */
-    ggctx = find_GRAPH_global_context(graph_oid);
-    /* verify we got a global context */
-    Assert(ggctx != NULL);
-
     /* get the graphid_array and size */
     graphid_array = GET_GRAPHID_ARRAY_FROM_CONTAINER(vpc);
     graphid_array_size = vpc->graphid_array_size;
+
+    /* get a GRAPH context that holds this path */
+    ggctx = find_GRAPH_context_for_path(graph_oid, graphid_array,
+                                        graphid_array_size);
 
     /* initialize our agtype array */
     MemSet(&path_result, 0, sizeof(agtype_in_state));
@@ -1841,7 +1958,7 @@ static agtype_value *build_path(VLE_path_container *vpc)
         agtype_value *agtv_edge = NULL;
 
         /* get the vertex entry from the hashtable */
-        ve = get_vertex_entry(ggctx, graphid_array[index]);
+        ve = get_path_vertex_entry(ggctx, graphid_array[index]);
         /* get the label name from the oid */
         label_name = get_rel_name(get_vertex_entry_label_table_oid(ve));
         /* reconstruct the vertex */

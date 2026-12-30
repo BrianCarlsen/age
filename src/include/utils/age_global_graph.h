@@ -60,6 +60,24 @@ GRAPH_global_context *manage_GRAPH_global_contexts(char *graph_name,
                                                    Oid graph_oid);
 GRAPH_global_context *find_GRAPH_global_context(Oid graph_oid);
 bool is_ggctx_invalid(GRAPH_global_context *ggctx);
+
+/* partial GRAPH contexts, which only hold what a traversal reaches */
+GRAPH_global_context *acquire_partial_GRAPH_context(
+    char *graph_name, Oid graph_oid, MemoryContext owner, int64 traversal_id,
+    char *edge_label_name, bool out, bool in);
+void expand_vertex_entry(GRAPH_global_context *ggctx, vertex_entry *ve);
+MemoryContext get_partial_GRAPH_mcxt(GRAPH_global_context *ggctx);
+uint32 get_partial_GRAPH_generation(GRAPH_global_context *ggctx);
+void *get_partial_GRAPH_state(GRAPH_global_context *ggctx);
+void set_partial_GRAPH_state(GRAPH_global_context *ggctx, void *state);
+
+/* lookups for the materialization of paths */
+GRAPH_global_context *find_GRAPH_context_for_path(Oid graph_oid,
+                                                  const graphid *ids,
+                                                  int64 count);
+vertex_entry *get_path_vertex_entry(GRAPH_global_context *ggctx,
+                                    graphid vertex_id);
+
 /* GRAPH retrieval functions */
 ListGraphId *get_graph_vertices(GRAPH_global_context *ggctx);
 vertex_entry *get_vertex_entry(GRAPH_global_context *ggctx,

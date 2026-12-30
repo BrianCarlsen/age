@@ -39,6 +39,13 @@
  */
 extern bool age_enable_containment;
 
+/*
+ * If set true, a variable length relationship with a known start vertex reads
+ * the vertices and edges it reaches through indexes. Otherwise it loads the
+ * whole graph into memory first.
+ */
+extern bool age_vle_on_demand;
+
 void define_config_params(void);
 
 #endif

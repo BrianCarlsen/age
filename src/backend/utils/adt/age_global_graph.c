@@ -19,11 +19,13 @@
 
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "access/heapam.h"
 #include "catalog/namespace.h"
 #include "commands/trigger.h"
 #include "common/hashfn.h"
 #include "commands/label_commands.h"
+#include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/lwlock.h"
 #include "utils/datum.h"
@@ -50,6 +52,7 @@
 #define VERTEX_HTAB_NAME "Vertex to edge lists " /* added a space at end for */
 #define VERTEX_HTAB_INITIAL_SIZE 10000
 #define EDGE_HTAB_INITIAL_SIZE 10000
+#define PARTIAL_HTAB_INITIAL_SIZE 64
 
 /* Maximum number of graphs tracked for version counting */
 #define AGE_MAX_GRAPHS 128
@@ -108,6 +111,8 @@ typedef struct vertex_entry
     VertexEdgeArray edges_self;    /* self-loop edge graphids (flat array) */
     Oid vertex_label_table_oid;    /* the label table oid */
     ItemPointerData tid;           /* physical tuple location for lazy fetch */
+    bool expanded;                 /* partial context: edges are loaded */
+    uint32 generation;             /* partial context: when it was loaded */
 } vertex_entry;
 
 /*
@@ -129,6 +134,15 @@ typedef struct edge_entry
     graphid end_vertex_id;         /* end vertex */
 } edge_entry;
 
+/* a label table and the indexes a partial context reads it through */
+typedef struct partial_label
+{
+    Oid relid;                     /* label table */
+    Oid id_index;                  /* vertex labels: index on id */
+    Oid start_index;               /* edge labels: index on start_id */
+    Oid end_index;                 /* edge labels: index on end_id */
+} partial_label;
+
 /*
  * GRAPH global context per graph. They are chained together via next.
  * Be aware that the global pointer will point to the root BUT that
@@ -149,10 +163,32 @@ typedef struct GRAPH_global_context
     int64 num_loaded_edges;        /* number of loaded edges in this graph */
     ListGraphId *vertices;         /* vertices for vertex hashtable cleanup */
     struct GRAPH_global_context *next; /* next graph */
+
+    /*
+     * The fields below are only used by partial contexts. A partial context
+     * belongs to one traversal of one query. It starts out empty and reads the
+     * vertices and edges that the traversal reaches, see
+     * acquire_partial_GRAPH_context().
+     */
+    bool partial;                  /* is this a partial context */
+    MemoryContext mcxt;            /* owns everything in the context */
+    MemoryContext owner;           /* per-query memory context it belongs to */
+    int64 traversal_id;            /* identifies the traversal in the query */
+    Oid edge_label_oid;            /* the only edge label to follow, if valid */
+    bool out;                      /* follow outgoing edges */
+    bool in;                       /* follow incoming edges */
+    uint32 generation;             /* entries of older ones are out of date */
+    List *vertex_labels;           /* list of partial_label */
+    List *edge_labels;             /* list of partial_label */
+    void *traversal_state;         /* private to the traversal */
+    MemoryContextCallback release; /* unlinks the context when owner ends */
 } GRAPH_global_context;
 
 /* global variable to hold the per process GRAPH global contexts */
 static GRAPH_global_context *global_graph_contexts = NULL;
+
+/* the partial contexts of the queries that are currently running */
+static GRAPH_global_context *partial_graph_contexts = NULL;
 
 /*
  * VertexEdgeArray helpers — flat-array adjacency container used by
@@ -219,6 +255,8 @@ static bool insert_vertex_edge(GRAPH_global_context *ggctx,
 static bool insert_vertex_entry(GRAPH_global_context *ggctx, graphid vertex_id,
                                 Oid vertex_label_table_oid,
                                 ItemPointerData tid);
+static vertex_entry *load_partial_vertex(GRAPH_global_context *ggctx,
+                                         graphid vertex_id);
 /* definitions */
 
 /*
@@ -345,9 +383,14 @@ static void create_GRAPH_global_hashtables(GRAPH_global_context *ggctx)
     vertex_ctl.keysize = sizeof(int64);
     vertex_ctl.entrysize = sizeof(vertex_entry);
     vertex_ctl.hash = graphid_hash;
-    ggctx->vertex_hashtable = hash_create(vhn, VERTEX_HTAB_INITIAL_SIZE,
+    vertex_ctl.hcxt = CurrentMemoryContext;
+    ggctx->vertex_hashtable = hash_create(vhn,
+                                          ggctx->partial ?
+                                          PARTIAL_HTAB_INITIAL_SIZE :
+                                          VERTEX_HTAB_INITIAL_SIZE,
                                           &vertex_ctl,
-                                          HASH_ELEM | HASH_FUNCTION);
+                                          HASH_ELEM | HASH_FUNCTION |
+                                          HASH_CONTEXT);
     pfree_if_not_null(vhn);
 
     /*
@@ -366,6 +409,8 @@ static void create_GRAPH_global_hashtables(GRAPH_global_context *ggctx)
     ggctx->edge_table = agehash_create_inline(ggctx->edge_table_mcxt,
                                               sizeof(graphid),
                                               sizeof(edge_entry),
+                                              ggctx->partial ?
+                                              PARTIAL_HTAB_INITIAL_SIZE :
                                               EDGE_HTAB_INITIAL_SIZE,
                                               graphid_hash,
                                               graphid_keyeq);
@@ -1274,6 +1319,41 @@ vertex_entry *get_vertex_entry(GRAPH_global_context *ggctx, graphid vertex_id)
     /* retrieve the current vertex entry */
     ve = (vertex_entry *)hash_search(ggctx->vertex_hashtable,
                                      (void *)&vertex_id, HASH_FIND, &found);
+
+    /* a partial context reads vertices when they are first asked for */
+    if (ggctx->partial &&
+        (ve == NULL || ve->generation != ggctx->generation))
+    {
+        ve = load_partial_vertex(ggctx, vertex_id);
+    }
+
+    return ve;
+}
+
+/*
+ * Find the entry of a vertex that is part of an already found path. Unlike
+ * get_vertex_entry() this accepts an entry that was read before a later clause
+ * of the same statement wrote to the graph.
+ */
+vertex_entry *get_path_vertex_entry(GRAPH_global_context *ggctx,
+                                    graphid vertex_id)
+{
+    vertex_entry *ve = hash_search(ggctx->vertex_hashtable, &vertex_id,
+                                   HASH_FIND, NULL);
+
+    if (ve == NULL && ggctx->partial)
+    {
+        ve = load_partial_vertex(ggctx, vertex_id);
+    }
+
+    if (ve == NULL)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_EXCEPTION),
+                 errmsg("vertex " INT64_FORMAT " of the path does not exist",
+                        vertex_id)));
+    }
+
     return ve;
 }
 
@@ -1336,6 +1416,472 @@ GRAPH_global_context *find_GRAPH_global_context(Oid graph_oid)
 
     /* we did not find it so return NULL */
     return NULL;
+}
+
+/*
+ * Partial GRAPH contexts
+ *
+ * Loading a graph reads every label table completely, however small the part
+ * is that a traversal visits. When the start vertex is known, the traversal can
+ * instead read what it reaches through the indexes on the id, start_id and
+ * end_id columns. A partial context holds that part of the graph. It is private
+ * to one traversal of one query and lives in the query's memory, so changes made
+ * by other sessions never invalidate it: the query's snapshot decides what it
+ * sees.
+ */
+
+/* Memory context callback: forget a partial context when its query ends. */
+static void release_partial_GRAPH_context(void *arg)
+{
+    GRAPH_global_context **link = &partial_graph_contexts;
+
+    while (*link != NULL && *link != arg)
+    {
+        link = &(*link)->next;
+    }
+
+    if (*link != NULL)
+    {
+        *link = (*link)->next;
+    }
+}
+
+/*
+ * Collect the indexes of a label table. Returns NULL if one that is needed is
+ * missing. An empty table doesn't need any.
+ */
+static partial_label *make_partial_label(Oid relid, bool need_id,
+                                         bool need_start, bool need_end)
+{
+    partial_label *label = palloc0(sizeof(partial_label));
+    Relation rel = table_open(relid, AccessShareLock);
+    bool usable;
+
+    label->relid = relid;
+
+    if (need_id)
+    {
+        label->id_index = find_usable_btree_index_for_attr(
+            rel, Anum_ag_label_vertex_table_id);
+    }
+    if (need_start)
+    {
+        label->start_index = find_usable_btree_index_for_attr(
+            rel, Anum_ag_label_edge_table_start_id);
+    }
+    if (need_end)
+    {
+        label->end_index = find_usable_btree_index_for_attr(
+            rel, Anum_ag_label_edge_table_end_id);
+    }
+
+    usable = (!need_id || OidIsValid(label->id_index)) &&
+             (!need_start || OidIsValid(label->start_index)) &&
+             (!need_end || OidIsValid(label->end_index));
+
+    if (!usable && RelationGetNumberOfBlocks(rel) > 0)
+    {
+        pfree(label);
+        label = NULL;
+    }
+
+    table_close(rel, AccessShareLock);
+
+    return label;
+}
+
+/* Fill the label lists. Returns false if a needed index is missing. */
+static bool collect_partial_labels(GRAPH_global_context *ggctx,
+                                   bool edge_label_missing)
+{
+    Snapshot snapshot = GetActiveSnapshot();
+    Oid nsp_oid = get_namespace_oid(ggctx->graph_name, false);
+    List *names;
+    ListCell *lc;
+
+    names = get_ag_labels_names(snapshot, ggctx->graph_oid, LABEL_TYPE_VERTEX);
+    foreach (lc, names)
+    {
+        partial_label *label = make_partial_label(
+            get_relname_relid(lfirst(lc), nsp_oid), true, false, false);
+
+        if (label == NULL)
+        {
+            return false;
+        }
+        ggctx->vertex_labels = lappend(ggctx->vertex_labels, label);
+    }
+
+    /* a label that doesn't exist has no edges to follow */
+    if (edge_label_missing)
+    {
+        return true;
+    }
+
+    if (OidIsValid(ggctx->edge_label_oid))
+    {
+        partial_label *label = make_partial_label(ggctx->edge_label_oid, false,
+                                                  ggctx->out, ggctx->in);
+
+        ggctx->edge_labels = list_make1(label);
+        return label != NULL;
+    }
+
+    names = get_ag_labels_names(snapshot, ggctx->graph_oid, LABEL_TYPE_EDGE);
+    foreach (lc, names)
+    {
+        partial_label *label = make_partial_label(
+            get_relname_relid(lfirst(lc), nsp_oid), false,
+            ggctx->out, ggctx->in);
+
+        if (label == NULL)
+        {
+            return false;
+        }
+        ggctx->edge_labels = lappend(ggctx->edge_labels, label);
+    }
+
+    return true;
+}
+
+/*
+ * Get the partial context of a traversal, creating it on first use.
+ *
+ * edge_label_name is NULL to follow edges of any label. traversal_id tells the
+ * traversals of a query apart. Returns NULL if the graph can't be read through
+ * indexes; the caller has to load the whole graph then.
+ */
+GRAPH_global_context *acquire_partial_GRAPH_context(
+    char *graph_name, Oid graph_oid, MemoryContext owner, int64 traversal_id,
+    char *edge_label_name, bool out, bool in)
+{
+    GRAPH_global_context *ggctx;
+    Snapshot snapshot = GetActiveSnapshot();
+    MemoryContext mcxt;
+    MemoryContext oldctx;
+    Oid edge_label_oid = InvalidOid;
+
+    if (edge_label_name != NULL)
+    {
+        edge_label_oid = get_label_relation(edge_label_name, graph_oid);
+    }
+
+    for (ggctx = partial_graph_contexts; ggctx != NULL; ggctx = ggctx->next)
+    {
+        if (ggctx->owner != owner || ggctx->graph_oid != graph_oid ||
+            ggctx->traversal_id != traversal_id ||
+            ggctx->edge_label_oid != edge_label_oid ||
+            ggctx->out != out || ggctx->in != in ||
+            (edge_label_name != NULL && !OidIsValid(edge_label_oid)) !=
+            (ggctx->edge_labels == NIL))
+        {
+            continue;
+        }
+
+        /*
+         * An earlier clause of this statement may have written to the graph
+         * since the last use. Read everything again when it is next needed, but
+         * keep the old entries: paths found earlier can still refer to them.
+         */
+        if (ggctx->xmin != snapshot->xmin || ggctx->xmax != snapshot->xmax ||
+            ggctx->curcid != snapshot->curcid)
+        {
+            ggctx->xmin = snapshot->xmin;
+            ggctx->xmax = snapshot->xmax;
+            ggctx->curcid = snapshot->curcid;
+            ggctx->generation++;
+        }
+
+        return ggctx;
+    }
+
+    mcxt = AllocSetContextCreate(owner, "AGE partial graph",
+                                 ALLOCSET_DEFAULT_SIZES);
+    oldctx = MemoryContextSwitchTo(mcxt);
+
+    ggctx = palloc0(sizeof(GRAPH_global_context));
+    ggctx->partial = true;
+    ggctx->mcxt = mcxt;
+    ggctx->owner = owner;
+    ggctx->graph_name = pstrdup(graph_name);
+    ggctx->graph_oid = graph_oid;
+    ggctx->traversal_id = traversal_id;
+    ggctx->edge_label_oid = edge_label_oid;
+    ggctx->out = out;
+    ggctx->in = in;
+    ggctx->xmin = snapshot->xmin;
+    ggctx->xmax = snapshot->xmax;
+    ggctx->curcid = snapshot->curcid;
+    ggctx->generation = 1;
+
+    if (!collect_partial_labels(ggctx, edge_label_name != NULL &&
+                                !OidIsValid(edge_label_oid)))
+    {
+        MemoryContextSwitchTo(oldctx);
+        MemoryContextDelete(mcxt);
+        return NULL;
+    }
+
+    create_GRAPH_global_hashtables(ggctx);
+
+    ggctx->release.func = release_partial_GRAPH_context;
+    ggctx->release.arg = ggctx;
+    MemoryContextRegisterResetCallback(mcxt, &ggctx->release);
+
+    ggctx->next = partial_graph_contexts;
+    partial_graph_contexts = ggctx;
+
+    MemoryContextSwitchTo(oldctx);
+
+    return ggctx;
+}
+
+/*
+ * Read one vertex by its id and store it in the context. Returns NULL if the
+ * vertex doesn't exist.
+ */
+static vertex_entry *load_partial_vertex(GRAPH_global_context *ggctx,
+                                         graphid vertex_id)
+{
+    label_cache_data *label_cache;
+    partial_label *label = NULL;
+    vertex_entry *ve = NULL;
+    ScanKeyData key;
+    Relation rel;
+    SysScanDesc scan;
+    HeapTuple tuple;
+    ListCell *lc;
+
+    label_cache = search_label_graph_oid_cache(ggctx->graph_oid,
+                                               GET_LABEL_ID(vertex_id));
+    if (label_cache == NULL || label_cache->kind != LABEL_KIND_VERTEX)
+    {
+        return NULL;
+    }
+
+    foreach (lc, ggctx->vertex_labels)
+    {
+        partial_label *candidate = lfirst(lc);
+
+        if (candidate->relid == label_cache->relation)
+        {
+            label = candidate;
+            break;
+        }
+    }
+
+    ScanKeyInit(&key, Anum_ag_label_vertex_table_id, BTEqualStrategyNumber,
+                F_GRAPHIDEQ, GRAPHID_GET_DATUM(vertex_id));
+
+    /* without an index this scans the table, which was empty at the start */
+    rel = table_open(label_cache->relation, AccessShareLock);
+    scan = systable_beginscan(rel, label ? label->id_index : InvalidOid,
+                              label && OidIsValid(label->id_index),
+                              GetActiveSnapshot(), 1, &key);
+    tuple = systable_getnext(scan);
+
+    if (HeapTupleIsValid(tuple))
+    {
+        bool found;
+
+        ve = hash_search(ggctx->vertex_hashtable, &vertex_id, HASH_ENTER,
+                         &found);
+        if (!found)
+        {
+            MemSet(ve, 0, sizeof(vertex_entry));
+            ve->vertex_id = vertex_id;
+        }
+
+        /* the edges are read again, but can use the same arrays */
+        ve->edges_in.size = 0;
+        ve->edges_out.size = 0;
+        ve->edges_self.size = 0;
+        ve->expanded = false;
+        ve->vertex_label_table_oid = RelationGetRelid(rel);
+        ve->tid = tuple->t_self;
+        ve->generation = ggctx->generation;
+    }
+
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+
+    return ve;
+}
+
+/* Read the edges of one label that start (or end) at a vertex. */
+static void load_partial_edges(GRAPH_global_context *ggctx, vertex_entry *ve,
+                               partial_label *label, bool outgoing)
+{
+    Oid index_oid = outgoing ? label->start_index : label->end_index;
+    AttrNumber attnum = outgoing ? Anum_ag_label_edge_table_start_id :
+                                   Anum_ag_label_edge_table_end_id;
+    ScanKeyData key;
+    Relation rel;
+    TupleDesc tupdesc;
+    SysScanDesc scan;
+    HeapTuple tuple;
+
+    ScanKeyInit(&key, attnum, BTEqualStrategyNumber, F_GRAPHIDEQ,
+                GRAPHID_GET_DATUM(ve->vertex_id));
+
+    rel = table_open(label->relid, AccessShareLock);
+    tupdesc = RelationGetDescr(rel);
+    scan = systable_beginscan(rel, index_oid, OidIsValid(index_oid),
+                              GetActiveSnapshot(), 1, &key);
+
+    while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        graphid edge_id;
+        graphid start_id;
+        graphid end_id;
+        edge_entry *ee;
+        bool isnull;
+        bool found;
+
+        /* a vertex can have very many edges */
+        CHECK_FOR_INTERRUPTS();
+
+        edge_id = DATUM_GET_GRAPHID(heap_getattr(
+            tuple, Anum_ag_label_edge_table_id, tupdesc, &isnull));
+        start_id = DATUM_GET_GRAPHID(heap_getattr(
+            tuple, Anum_ag_label_edge_table_start_id, tupdesc, &isnull));
+        end_id = DATUM_GET_GRAPHID(heap_getattr(
+            tuple, Anum_ag_label_edge_table_end_id, tupdesc, &isnull));
+
+        /* both scans of an undirected traversal find a self loop */
+        if (!outgoing && ggctx->out && start_id == end_id)
+        {
+            continue;
+        }
+
+        /* the edge is known already if its other vertex was expanded */
+        ee = (edge_entry *) agehash_insert(ggctx->edge_table, &edge_id, &found);
+        ee->edge_label_table_oid = label->relid;
+        ee->tid = tuple->t_self;
+        ee->start_vertex_id = start_id;
+        ee->end_vertex_id = end_id;
+
+        if (start_id == end_id)
+        {
+            vea_append(&ve->edges_self, edge_id);
+        }
+        else if (outgoing)
+        {
+            vea_append(&ve->edges_out, edge_id);
+        }
+        else
+        {
+            vea_append(&ve->edges_in, edge_id);
+        }
+    }
+
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+}
+
+/*
+ * Make sure that the edges of a vertex are loaded, in the directions that the
+ * traversal follows. Does nothing if the whole graph is loaded.
+ *
+ * Note: This can move the entries of the edge table. Edge entries retrieved
+ *       before the call are invalid after it.
+ */
+void expand_vertex_entry(GRAPH_global_context *ggctx, vertex_entry *ve)
+{
+    MemoryContext oldctx;
+    ListCell *lc;
+
+    if (!ggctx->partial || ve->expanded)
+    {
+        return;
+    }
+
+    oldctx = MemoryContextSwitchTo(ggctx->mcxt);
+
+    foreach (lc, ggctx->edge_labels)
+    {
+        partial_label *label = lfirst(lc);
+
+        if (ggctx->out)
+        {
+            load_partial_edges(ggctx, ve, label, true);
+        }
+        if (ggctx->in)
+        {
+            load_partial_edges(ggctx, ve, label, false);
+        }
+    }
+
+    ve->expanded = true;
+
+    MemoryContextSwitchTo(oldctx);
+}
+
+/* Accessors for the state that a traversal keeps with its partial context. */
+MemoryContext get_partial_GRAPH_mcxt(GRAPH_global_context *ggctx)
+{
+    return ggctx->mcxt;
+}
+
+uint32 get_partial_GRAPH_generation(GRAPH_global_context *ggctx)
+{
+    return ggctx->generation;
+}
+
+void *get_partial_GRAPH_state(GRAPH_global_context *ggctx)
+{
+    return ggctx->traversal_state;
+}
+
+void set_partial_GRAPH_state(GRAPH_global_context *ggctx, void *state)
+{
+    ggctx->traversal_state = state;
+}
+
+/*
+ * Find a context that can materialize a path, given as alternating vertex and
+ * edge ids. Raises an error if there is none.
+ */
+GRAPH_global_context *find_GRAPH_context_for_path(Oid graph_oid,
+                                                  const graphid *ids,
+                                                  int64 count)
+{
+    GRAPH_global_context *ggctx;
+
+    for (ggctx = partial_graph_contexts; ggctx != NULL; ggctx = ggctx->next)
+    {
+        bool complete;
+        int64 i;
+
+        if (ggctx->graph_oid != graph_oid)
+        {
+            continue;
+        }
+
+        /* vertices are read when needed, so it is the edges that matter */
+        complete = count > 1 || hash_search(ggctx->vertex_hashtable, &ids[0],
+                                            HASH_FIND, NULL) != NULL;
+
+        for (i = 1; i < count && complete; i += 2)
+        {
+            complete = agehash_lookup(ggctx->edge_table, &ids[i]) != NULL;
+        }
+
+        if (complete)
+        {
+            return ggctx;
+        }
+    }
+
+    ggctx = find_GRAPH_global_context(graph_oid);
+    if (ggctx == NULL)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("graph data for the referenced VLE path is not available")));
+    }
+
+    return ggctx;
 }
 
 /* graph vertices accessor */

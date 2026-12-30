@@ -411,6 +411,75 @@ $$) AS (person agtype, city agtype, place agtype);
 SELECT drop_graph('issue_2092', true);
 
 --
+-- On-demand loading: with a known start vertex only the reached part of the
+-- graph is read, through indexes (age.vle_on_demand).
+--
+SELECT create_graph('vle_on_demand');
+SELECT * FROM cypher('vle_on_demand', $$
+    CREATE (a:N {i: 1})-[:R {w: 1}]->(b:N {i: 2})-[:R {w: 2}]->(c:M {i: 3})-[:R {w: 1}]->(a),
+           (b)-[:Q]->(:M {i: 4}), (c)-[:R {w: 3}]->(c), (:N {i: 5})
+$$) AS (a agtype);
+CREATE FUNCTION vle_on_demand_paths(VARIADIC text[]) RETURNS TABLE (pattern text, rows bigint, same boolean)
+LANGUAGE plpgsql AS $f$
+DECLARE
+    q text := 'SELECT array_agg(format(''%%s'', r) ORDER BY format(''%%s'', r) COLLATE "C") '
+              'FROM cypher(''vle_on_demand'', $c$ MATCH (s) WHERE s.i > 0 MATCH p = (s)%s(t) RETURN p $c$) AS (r agtype)';
+    on_demand text[];
+    full_load text[];
+BEGIN
+    FOREACH pattern IN ARRAY $1 LOOP
+        SET LOCAL age.vle_on_demand = on;
+        EXECUTE format(q, pattern) INTO on_demand;
+        SET LOCAL age.vle_on_demand = off;
+        EXECUTE format(q, pattern) INTO full_load;
+        rows := coalesce(cardinality(on_demand), 0);
+        same := on_demand IS NOT DISTINCT FROM full_load;
+        RETURN NEXT;
+    END LOOP;
+END $f$;
+-- the results are those of a fully loaded graph
+SELECT * FROM vle_on_demand_paths('-[:R*0..3]->', '<-[:R*1..3]-', '-[:R*1..3]-',
+    '-[*]->', '-[*0..2]-', '-[:Q*1..1]-', '-[:R*1..2 {w: 1}]->', '-[:NOPE*0..2]->', '-[:R*0..0]->');
+DROP FUNCTION vle_on_demand_paths;
+-- a traversal sees what earlier clauses of its own statement wrote
+SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N) WHERE n.i = 1
+    CREATE (n)-[:NEW]->(x:X {i: n.i * 10})
+    WITH n MATCH (n)-[:NEW*1..2]->(y) RETURN n.i, y.i ORDER BY n.i
+$$) AS (n agtype, y agtype);
+-- an OPTIONAL MATCH without a result has nothing to start from
+SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N) OPTIONAL MATCH (n)-[:Q]->(m) OPTIONAL MATCH (m)<-[:Q*1..2]-(t)
+    RETURN n.i, m.i, t.i ORDER BY n.i
+$$) AS (n agtype, m agtype, t agtype);
+-- interleaved cursors, with a write and an error in between
+BEGIN;
+DECLARE c1 CURSOR FOR SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N {i: 1}) MATCH p = (n)-[:R*1..2]->() RETURN [x IN nodes(p) | x.i] $$) AS (p agtype);
+FETCH 1 FROM c1;
+DECLARE c2 CURSOR FOR SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N {i: 1}) MATCH p = (n)-[:R*1..2]->() RETURN [x IN nodes(p) | x.i] $$) AS (p agtype);
+FETCH 1 FROM c2;
+SAVEPOINT s1;
+SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N {i: 1}) MATCH (n)-[e:R*1..2]->(m) RETURN 1 / (m.i - 2) $$) AS (p agtype);
+ROLLBACK TO s1;
+SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N {i: 2})-[e:R]->() DELETE e $$) AS (p agtype);
+FETCH ALL FROM c1;
+CLOSE c1;
+FETCH ALL FROM c2;
+ROLLBACK;
+-- without an index on start_id the whole graph is loaded
+DO $$ DECLARE i regclass; BEGIN
+    FOR i IN SELECT indexrelid FROM pg_index WHERE indrelid = 'vle_on_demand."R"'::regclass AND indkey[0] = 2
+    LOOP EXECUTE format('DROP INDEX %s', i); END LOOP;
+END $$;
+SELECT * FROM cypher('vle_on_demand', $$
+    MATCH (n:N {i: 1}) MATCH (n)-[:R*1..2]->(m) RETURN m.i ORDER BY m.i $$) AS (m agtype);
+SELECT drop_graph('vle_on_demand', true);
+
+--
 -- Clean up
 --
 
