@@ -26,9 +26,11 @@
 #include "access/htup_details.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_subscription_rel.h"
 #include "commands/trigger.h"
 #include "common/hashfn.h"
 #include "commands/label_commands.h"
+#include "access/xlog.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/lwlock.h"
@@ -80,6 +82,7 @@
 typedef struct GraphVersionEntry
 {
     Oid graph_oid;                 /* graph identifier (0 = unused slot) */
+    pg_atomic_uint32 writers;      /* open transactions that changed it */
     pg_atomic_uint64 version;      /* monotonic change counter */
 } GraphVersionEntry;
 
@@ -112,6 +115,16 @@ static VersionMode version_mode = VERSION_MODE_UNKNOWN;
 
 /* For PG < 17 shmem path */
 static GraphVersionState *shmem_version_state = NULL;
+
+/* the slots of the graphs that the current transaction changed */
+static bool written_slots[AGE_MAX_GRAPHS];
+static bool have_written_slots = false;
+
+/*
+ * Incremented when a transaction or subtransaction of this backend is rolled
+ * back. What was loaded before can contain the changes that are undone.
+ */
+static uint64 rollback_count = 0;
 
 /* internal data structures implementation */
 
@@ -169,13 +182,18 @@ typedef struct GRAPH_global_context
     AgeHashTable *edge_table;      /* edge to vertex map (Robin Hood) */
     MemoryContext edge_table_mcxt; /* private context owning edge_table */
     uint64 graph_version;          /* version counter for cache invalidation */
-    TransactionId xmin;            /* snapshot fallback: transaction xmin */
-    TransactionId xmax;            /* snapshot fallback: transaction xmax */
-    CommandId curcid;              /* snapshot fallback: command id */
+    TransactionId xmin;            /* snapshot it was loaded with: xmin */
+    TransactionId xmax;            /* snapshot it was loaded with: xmax */
+    CommandId curcid;              /* snapshot it was loaded with: command id */
+    uint32 xcnt;                   /* snapshot it was loaded with: xip */
+    TransactionId *xip;
+    bool current;                  /* no changes were under way when loaded */
+    uint64 rollback_count;         /* value of rollback_count when loaded */
     int64 num_loaded_vertices;     /* number of loaded vertices in this graph */
     int64 num_loaded_edges;        /* number of loaded edges in this graph */
     ListGraphId *vertices;         /* vertices for vertex hashtable cleanup */
     struct GRAPH_global_context *next; /* next graph */
+    MemoryContext mcxt;            /* owns everything in the context */
 
     /*
      * The fields below are only used by partial contexts. A partial context
@@ -184,7 +202,6 @@ typedef struct GRAPH_global_context
      * acquire_partial_GRAPH_context().
      */
     bool partial;                  /* is this a partial context */
-    MemoryContext mcxt;            /* owns everything in the context */
     MemoryContext owner;           /* per-query memory context it belongs to */
     int64 traversal_id;            /* identifies the traversal in the query */
     Oid edge_label_oid;            /* the only edge label to follow, if valid */
@@ -270,52 +287,190 @@ static bool insert_vertex_entry(GRAPH_global_context *ggctx, graphid vertex_id,
                                 ItemPointerData tid);
 static vertex_entry *load_partial_vertex(GRAPH_global_context *ggctx,
                                          graphid vertex_id);
+static GraphVersionState *get_version_state(void);
+static uint64 get_settled_graph_version(Oid graph_oid);
+static void init_version_entries(GraphVersionState *state);
 /* definitions */
+
+/* Does the context show exactly what the snapshot shows? */
+static bool is_same_snapshot(GRAPH_global_context *ggctx, Snapshot snapshot)
+{
+    return ggctx->xmin == snapshot->xmin && ggctx->xmax == snapshot->xmax &&
+           ggctx->curcid == snapshot->curcid &&
+           ggctx->xcnt == snapshot->xcnt &&
+           (ggctx->xcnt == 0 ||
+            memcmp(ggctx->xip, snapshot->xip,
+                   ggctx->xcnt * sizeof(TransactionId)) == 0);
+}
+
+/*
+ * Is the snapshot older than the one that the context was loaded with? It is if
+ * a transaction runs in the snapshot that was finished for the context. This
+ * happens with cursors.
+ */
+static bool is_older_snapshot(GRAPH_global_context *ggctx, Snapshot snapshot)
+{
+    uint32 i;
+    uint32 j;
+
+    if (TransactionIdPrecedes(snapshot->xmax, ggctx->xmax))
+    {
+        return true;
+    }
+
+    for (i = 0; i < snapshot->xcnt; i++)
+    {
+        if (!TransactionIdPrecedes(snapshot->xip[i], ggctx->xmax))
+        {
+            continue;
+        }
+
+        for (j = 0; j < ggctx->xcnt; j++)
+        {
+            if (ggctx->xip[j] == snapshot->xip[i])
+            {
+                break;
+            }
+        }
+
+        if (j == ggctx->xcnt)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * Get the version of a graph, provided that no open transaction has changed it.
+ * Returns 0 otherwise, or if the graph isn't tracked.
+ *
+ * A transaction is counted as a writer from its first change until after its
+ * changes became visible to others, and it increments the version before it
+ * stops being counted. So the order of the two reads matters.
+ */
+static uint64 get_settled_graph_version(Oid graph_oid)
+{
+    GraphVersionState *state = get_version_state();
+    int i;
+
+    /* a standby server doesn't know about the changes on the primary */
+    if (state == NULL || RecoveryInProgress())
+    {
+        return 0;
+    }
+
+    for (i = 0; i < state->num_entries; i++)
+    {
+        if (state->entries[i].graph_oid == graph_oid)
+        {
+            if (pg_atomic_read_u32(&state->entries[i].writers) != 0)
+            {
+                return 0;
+            }
+            pg_read_barrier();
+            return pg_atomic_read_u64(&state->entries[i].version);
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Is a table of the graph the target of a logical replication subscription?
+ * Those changes are applied without any trigger or hook that could report them.
+ */
+static bool is_graph_subscribed(Oid graph_oid)
+{
+    Relation rel;
+    SysScanDesc scan;
+    HeapTuple tuple;
+    bool subscribed = false;
+
+    rel = table_open(SubscriptionRelRelationId, AccessShareLock);
+    scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+    while (!subscribed && HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Oid relid = ((Form_pg_subscription_rel) GETSTRUCT(tuple))->srrelid;
+
+        subscribed = get_graph_oid_for_table(relid) == graph_oid;
+    }
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+
+    return subscribed;
+}
+
+/*
+ * Remember what a context is loaded with. To be called before loading it.
+ *
+ * The version may only be relied on later if the snapshot shows the latest
+ * state of the graph. A transaction could have changed the graph, and finished,
+ * since the snapshot was taken. In that case, a snapshot taken now is
+ * different.
+ */
+static void set_ggctx_snapshot(GRAPH_global_context *ggctx)
+{
+    Snapshot snapshot = GetActiveSnapshot();
+    Snapshot latest;
+    CommandId curcid;
+
+    ggctx->xmin = snapshot->xmin;
+    ggctx->xmax = snapshot->xmax;
+    ggctx->curcid = snapshot->curcid;
+    ggctx->xcnt = snapshot->xcnt;
+    if (snapshot->xcnt > 0)
+    {
+        ggctx->xip = palloc(snapshot->xcnt * sizeof(TransactionId));
+        memcpy(ggctx->xip, snapshot->xip,
+               snapshot->xcnt * sizeof(TransactionId));
+    }
+    ggctx->rollback_count = rollback_count;
+
+    ggctx->graph_version = get_settled_graph_version(ggctx->graph_oid);
+    pg_read_barrier();
+
+    latest = GetLatestSnapshot();
+    curcid = latest->curcid;
+    latest->curcid = snapshot->curcid;
+    ggctx->current = ggctx->graph_version != 0 &&
+                     is_same_snapshot(ggctx, latest);
+    latest->curcid = curcid;
+
+    if (ggctx->current && is_graph_subscribed(ggctx->graph_oid))
+    {
+        ggctx->current = false;
+    }
+}
 
 /*
  * Helper function to determine validity of the passed GRAPH_global_context.
  *
- * Uses graph-specific version counters (via DSM or shmem) when available.
- * Falls back to snapshot-based invalidation when shared memory is not
- * initialized (PG < 17 without shared_preload_libraries).
- *
- * The version counter approach only invalidates when the specific graph
- * has been mutated (via Cypher operations or SQL triggers), avoiding false
- * invalidation from unrelated transactions on the server.
+ * It is valid if it was loaded with the snapshot that is used now, or if the
+ * graph hasn't changed since. All changes are tracked in shared memory, made by
+ * Cypher or by SQL (through triggers), see increment_graph_version().
  */
 bool is_ggctx_invalid(GRAPH_global_context *ggctx)
 {
-    /* use version counter if DSM or SHMEM mode is active */
-    if (version_mode == VERSION_MODE_DSM || version_mode == VERSION_MODE_SHMEM)
-    {
-        uint64 current_version = get_graph_version(ggctx->graph_oid);
+    Snapshot snapshot = GetActiveSnapshot();
 
-        /*
-         * If current_version is 0, no mutations have been tracked through
-         * the version counter system yet. Fall through to snapshot-based
-         * checking for safety — the graph may have been mutated via paths
-         * that don't increment the counter (e.g., before executor hooks
-         * are in place, or via direct SQL without triggers).
-         *
-         * Once current_version > 0, we know the counter is actively
-         * tracking this graph and can rely on it exclusively.
-         */
-        if (current_version > 0)
-        {
-            return (ggctx->graph_version != current_version);
-        }
-        /* fall through to snapshot check */
+    if (ggctx->rollback_count != rollback_count)
+    {
+        return true;
     }
 
-    /* SNAPSHOT fallback: original behavior — check snapshot ids */
+    if (is_same_snapshot(ggctx, snapshot))
     {
-        Snapshot snap = GetActiveSnapshot();
-
-        return (ggctx->xmin != snap->xmin ||
-                ggctx->xmax != snap->xmax ||
-                ggctx->curcid != snap->curcid);
+        return false;
     }
+
+    return !ggctx->current ||
+           ggctx->graph_version !=
+               get_settled_graph_version(ggctx->graph_oid) ||
+           is_older_snapshot(ggctx, snapshot);
 }
+
 /*
  * Fast hash function for graphid (int64) keys.
  *
@@ -847,7 +1002,8 @@ static void load_vertex_hashtable(GRAPH_global_context *ggctx)
 
         /* end the scan and close the relation */
         table_endscan(scan_desc);
-        table_close(graph_vertex_label, AccessShareLock);
+        /* keep the lock: VACUUM FULL would move the tuples we refer to */
+        table_close(graph_vertex_label, NoLock);
     }
 }
 
@@ -974,7 +1130,8 @@ static void load_edge_hashtable(GRAPH_global_context *ggctx)
 
         /* end the scan and close the relation */
         table_endscan(scan_desc);
-        table_close(graph_edge_label, AccessShareLock);
+        /* keep the lock: VACUUM FULL would move the tuples we refer to */
+        table_close(graph_edge_label, NoLock);
     }
 }
 
@@ -995,77 +1152,10 @@ static void freeze_GRAPH_global_hashtables(GRAPH_global_context *ggctx)
  */
 static bool free_specific_GRAPH_global_context(GRAPH_global_context *ggctx)
 {
-    GraphIdNode *curr_vertex = NULL;
-
-    /* don't do anything if NULL */
-    if (ggctx == NULL)
+    if (ggctx != NULL)
     {
-        return true;
+        MemoryContextDelete(ggctx->mcxt);
     }
-
-    /* free the graph name */
-    pfree_if_not_null(ggctx->graph_name);
-    ggctx->graph_name = NULL;
-
-    ggctx->graph_oid = InvalidOid;
-    ggctx->next = NULL;
-
-    /* free the vertex edge lists and properties, starting with the head */
-    curr_vertex = peek_stack_head(ggctx->vertices);
-    while (curr_vertex != NULL)
-    {
-        GraphIdNode *next_vertex = NULL;
-        vertex_entry *value = NULL;
-        bool found = false;
-        graphid vertex_id;
-
-        /* get the next vertex in the list, if any */
-        next_vertex = next_GraphIdNode(curr_vertex);
-
-        /* get the current vertex id */
-        vertex_id = get_graphid(curr_vertex);
-
-        /* retrieve the vertex entry */
-        value = (vertex_entry *)hash_search(ggctx->vertex_hashtable,
-                                            (void *)&vertex_id, HASH_FIND,
-                                            &found);
-        /* this is bad if it isn't found, but leave that to the caller */
-        if (found == false)
-        {
-            return false;
-        }
-
-        /* free the edge arrays associated with this vertex */
-        vea_free(&value->edges_in);
-        vea_free(&value->edges_out);
-        vea_free(&value->edges_self);
-
-        /* move to the next vertex */
-        curr_vertex = next_vertex;
-    }
-
-    /* free the vertices list */
-    free_ListGraphId(ggctx->vertices);
-    ggctx->vertices = NULL;
-
-    /* free the hashtables */
-    hash_destroy(ggctx->vertex_hashtable);
-    /*
-     * The edge_table and all of its slots live entirely inside
-     * edge_table_mcxt, so a single MemoryContextDelete reclaims them.
-     */
-    if (ggctx->edge_table_mcxt != NULL)
-    {
-        MemoryContextDelete(ggctx->edge_table_mcxt);
-    }
-
-    ggctx->vertex_hashtable = NULL;
-    ggctx->edge_table = NULL;
-    ggctx->edge_table_mcxt = NULL;
-
-    /* free the context */
-    pfree_if_not_null(ggctx);
-    ggctx = NULL;
 
     return true;
 }
@@ -1085,6 +1175,7 @@ GRAPH_global_context *manage_GRAPH_global_contexts(char *graph_name,
     GRAPH_global_context *new_ggctx = NULL;
     GRAPH_global_context *curr_ggctx = NULL;
     GRAPH_global_context *prev_ggctx = NULL;
+    MemoryContext mcxt = NULL;
     MemoryContext oldctx = NULL;
 
     /* we need a higher context, or one that isn't destroyed by SRF exit */
@@ -1163,32 +1254,24 @@ GRAPH_global_context *manage_GRAPH_global_contexts(char *graph_name,
         curr_ggctx = curr_ggctx->next;
     }
 
-    /* otherwise, we need to create one and possibly attach it */
+    /*
+     * Otherwise, we need to create one. Until it is completely loaded, it
+     * belongs to the caller's memory context and nothing refers to it. If
+     * loading fails, or is canceled, nothing is left of it.
+     */
+    mcxt = AllocSetContextCreate(oldctx, "AGE global graph",
+                                 ALLOCSET_DEFAULT_SIZES);
+    MemoryContextSwitchTo(mcxt);
+
     new_ggctx = palloc0(sizeof(GRAPH_global_context));
-
-    if (global_graph_contexts != NULL)
-    {
-        new_ggctx->next = global_graph_contexts;
-    }
-    else
-    {
-        new_ggctx->next = NULL;
-    }
-
-    /* set the global context variable */
-    global_graph_contexts = new_ggctx;
+    new_ggctx->mcxt = mcxt;
 
     /* set the graph name and oid */
     new_ggctx->graph_name = pstrdup(graph_name);
     new_ggctx->graph_oid = graph_oid;
 
-    /* set the graph version counter for cache invalidation */
-    new_ggctx->graph_version = get_graph_version(graph_oid);
-
-    /* set snapshot fields for SNAPSHOT fallback mode */
-    new_ggctx->xmin = GetActiveSnapshot()->xmin;
-    new_ggctx->xmax = GetActiveSnapshot()->xmax;
-    new_ggctx->curcid = GetActiveSnapshot()->curcid;
+    /* remember what is needed to tell if it is still valid later */
+    set_ggctx_snapshot(new_ggctx);
 
     /* initialize our vertices list */
     new_ggctx->vertices = NULL;
@@ -1198,6 +1281,10 @@ GRAPH_global_context *manage_GRAPH_global_contexts(char *graph_name,
     load_GRAPH_global_hashtables(new_ggctx);
     freeze_GRAPH_global_hashtables(new_ggctx);
 
+    /* it is complete, keep it */
+    MemoryContextSetParent(mcxt, TopMemoryContext);
+    new_ggctx->next = global_graph_contexts;
+    global_graph_contexts = new_ggctx;
 
     /* switch back to the previous memory context */
     MemoryContextSwitchTo(oldctx);
@@ -1716,7 +1803,8 @@ static vertex_entry *load_partial_vertex(GRAPH_global_context *ggctx,
     }
 
     systable_endscan(scan);
-    table_close(rel, AccessShareLock);
+    /* keep the lock: VACUUM FULL would move the tuples we refer to */
+    table_close(rel, NoLock);
 
     return ve;
 }
@@ -1789,7 +1877,8 @@ static void load_partial_edges(GRAPH_global_context *ggctx, vertex_entry *ve,
     }
 
     systable_endscan(scan);
-    table_close(rel, AccessShareLock);
+    /* keep the lock: VACUUM FULL would move the tuples we refer to */
+    table_close(rel, NoLock);
 }
 
 /*
@@ -1887,6 +1976,21 @@ GRAPH_global_context *find_GRAPH_context_for_path(Oid graph_oid,
     }
 
     ggctx = find_GRAPH_global_context(graph_oid);
+    if (ggctx != NULL)
+    {
+        int64 i;
+
+        /* it can have been loaded again since the path was found */
+        for (i = 1; i < count; i += 2)
+        {
+            if (agehash_lookup(ggctx->edge_table, &ids[i]) == NULL)
+            {
+                ggctx = NULL;
+                break;
+            }
+        }
+    }
+
     if (ggctx == NULL)
     {
         ereport(ERROR,
@@ -1993,13 +2097,16 @@ static Datum fetch_entry_properties(Oid label_table_oid, ItemPointer tid,
     {
         TransactionId xmax = HeapTupleHeaderGetUpdateXid(tuple.t_data);
 
-        if (TransactionIdIsValid(xmax) &&
-            TransactionIdIsCurrentTransactionId(xmax))
-        {
-            Datum id = heap_getattr(&tuple, id_attnum, tupdesc, &isnull);
+        usable = TransactionIdIsValid(xmax) &&
+                 TransactionIdIsCurrentTransactionId(xmax);
+    }
 
-            usable = !isnull && DATUM_GET_GRAPHID(id) == expected_id;
-        }
+    /* never return the properties of another entity */
+    if (usable)
+    {
+        Datum id = heap_getattr(&tuple, id_attnum, tupdesc, &isnull);
+
+        usable = !isnull && DATUM_GET_GRAPHID(id) == expected_id;
     }
 
     if (usable)
@@ -2378,6 +2485,18 @@ Datum age_graph_stats(PG_FUNCTION_ARGS)
  * ============================================================================
  */
 
+static void init_version_entries(GraphVersionState *state)
+{
+    int i;
+
+    for (i = 0; i < AGE_MAX_GRAPHS; i++)
+    {
+        state->entries[i].graph_oid = InvalidOid;
+        pg_atomic_init_u32(&state->entries[i].writers, 0);
+        pg_atomic_init_u64(&state->entries[i].version, 0);
+    }
+}
+
 #if PG_VERSION_NUM >= 170000
 /*
  * DSM path: GetNamedDSMSegment init callback.
@@ -2391,7 +2510,7 @@ static void age_dsm_init_callback(void *ptr)
                      LWLockNewTrancheId());
     LWLockRegisterTranche(state->lock.tranche, "age_graph_version");
     state->num_entries = 0;
-    memset(state->entries, 0, sizeof(state->entries));
+    init_version_entries(state);
 }
 
 /*
@@ -2400,13 +2519,18 @@ static void age_dsm_init_callback(void *ptr)
  */
 static GraphVersionState *get_version_state_dsm(void)
 {
+    /* stays attached until the backend exits, also needed at commit */
+    static GraphVersionState *state = NULL;
     bool found;
 
-    return (GraphVersionState *)
-        GetNamedDSMSegment("age_graph_versions",
-                           sizeof(GraphVersionState),
-                           age_dsm_init_callback,
-                           &found);
+    if (state == NULL)
+    {
+        state = GetNamedDSMSegment("age_graph_version_state",
+                                   sizeof(GraphVersionState),
+                                   age_dsm_init_callback, &found);
+    }
+
+    return state;
 }
 #endif /* PG_VERSION_NUM >= 170000 */
 
@@ -2438,8 +2562,7 @@ void age_graph_version_shmem_startup(void)
         LWLockRegisterTranche(shmem_version_state->lock.tranche,
                               "age_graph_version");
         shmem_version_state->num_entries = 0;
-        memset(shmem_version_state->entries, 0,
-               sizeof(shmem_version_state->entries));
+        init_version_entries(shmem_version_state);
     }
 
     LWLockRelease(AddinShmemInitLock);
@@ -2497,30 +2620,87 @@ static GraphVersionState *get_version_state(void)
 }
 
 /*
- * Get the current version counter for a graph.
- * Returns 0 if the graph has never been tracked or if shared memory
- * is not available. Lock-free read via pg_atomic_read_u64.
+ * The transaction ends: its changes are visible to others from now on, or gone.
+ * Invalidate what was loaded while it was open.
  */
-uint64 get_graph_version(Oid graph_oid)
+static void settle_written_graphs(void)
 {
     GraphVersionState *state = get_version_state();
     int i;
 
-    if (state == NULL)
+    for (i = 0; i < AGE_MAX_GRAPHS; i++)
     {
-        return 0;
-    }
-
-    /* lock-free scan of the array */
-    for (i = 0; i < state->num_entries; i++)
-    {
-        if (state->entries[i].graph_oid == graph_oid)
+        if (written_slots[i])
         {
-            return pg_atomic_read_u64(&state->entries[i].version);
+            written_slots[i] = false;
+            pg_atomic_fetch_add_u64(&state->entries[i].version, 1);
+            pg_atomic_fetch_sub_u32(&state->entries[i].writers, 1);
         }
     }
 
-    return 0;
+    have_written_slots = false;
+}
+
+static void graph_version_xact_callback(XactEvent event, void *arg)
+{
+    switch (event)
+    {
+    case XACT_EVENT_ABORT:
+    case XACT_EVENT_PARALLEL_ABORT:
+        rollback_count++;
+        /* fall through */
+    case XACT_EVENT_COMMIT:
+    case XACT_EVENT_PARALLEL_COMMIT:
+        if (have_written_slots)
+        {
+            settle_written_graphs();
+        }
+        break;
+    case XACT_EVENT_PREPARE:
+        /*
+         * We aren't told when a prepared transaction is committed. Let it be
+         * counted as a writer until the server restarts. Then the graph is
+         * loaded more often than necessary, but never out of date.
+         */
+        memset(written_slots, 0, sizeof(written_slots));
+        have_written_slots = false;
+        break;
+    default:
+        break;
+    }
+}
+
+static void graph_version_subxact_callback(SubXactEvent event,
+                                           SubTransactionId subid,
+                                           SubTransactionId parent_subid,
+                                           void *arg)
+{
+    if (event == SUBXACT_EVENT_ABORT_SUB)
+    {
+        rollback_count++;
+    }
+}
+
+/* Register the current transaction as a writer, and increment the version. */
+static void mark_graph_written(GraphVersionState *state, int slot)
+{
+    static bool registered = false;
+
+    if (!registered)
+    {
+        RegisterXactCallback(graph_version_xact_callback, NULL);
+        RegisterSubXactCallback(graph_version_subxact_callback, NULL);
+        registered = true;
+    }
+
+    if (!written_slots[slot])
+    {
+        pg_atomic_fetch_add_u32(&state->entries[slot].writers, 1);
+        written_slots[slot] = true;
+        have_written_slots = true;
+    }
+
+    pg_atomic_fetch_add_u64(&state->entries[slot].version, 1);
 }
 
 /*
@@ -2543,7 +2723,7 @@ void increment_graph_version(Oid graph_oid)
     {
         if (state->entries[i].graph_oid == graph_oid)
         {
-            pg_atomic_fetch_add_u64(&state->entries[i].version, 1);
+            mark_graph_written(state, i);
             return;
         }
     }
@@ -2557,7 +2737,7 @@ void increment_graph_version(Oid graph_oid)
         if (state->entries[i].graph_oid == graph_oid)
         {
             LWLockRelease(&state->lock);
-            pg_atomic_fetch_add_u64(&state->entries[i].version, 1);
+            mark_graph_written(state, i);
             return;
         }
     }
@@ -2612,20 +2792,14 @@ void increment_graph_version(Oid graph_oid)
                 }
             }
 
-            if (appending)
-            {
-                pg_atomic_init_u64(&state->entries[idx].version, seed + 1);
-            }
-            else
-            {
-                pg_atomic_write_u64(&state->entries[idx].version, seed + 1);
-            }
+            pg_atomic_write_u64(&state->entries[idx].version, seed + 1);
         }
 
         /*
          * Publish the version before the oid: readers match on the oid without
          * the lock and must never find a slot whose version is not yet set.
          */
+        mark_graph_written(state, idx);
         pg_write_barrier();
         state->entries[idx].graph_oid = graph_oid;
 
@@ -2714,7 +2888,7 @@ void increment_all_graph_versions(void)
     {
         if (state->entries[i].graph_oid != InvalidOid)
         {
-            pg_atomic_fetch_add_u64(&state->entries[i].version, 1);
+            mark_graph_written(state, i);
         }
     }
 }
@@ -2727,6 +2901,16 @@ void increment_all_graph_versions(void)
 Oid get_graph_oid_for_table(Oid table_oid)
 {
     label_cache_data *lcd = NULL;
+
+    /*
+     * This is called for any table. The catalog of AGE doesn't exist if the
+     * extension isn't installed in this database, or is being created.
+     */
+    if (!OidIsValid(get_relname_relid("ag_label_relation_index",
+                                      get_namespace_oid("ag_catalog", true))))
+    {
+        return InvalidOid;
+    }
 
     lcd = search_label_relation_cache(table_oid);
 

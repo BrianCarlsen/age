@@ -54,6 +54,7 @@ void ag_ProcessUtility_hook(PlannedStmt *pstmt, const char *queryString, bool re
 static bool is_age_drop(DropStmt *drop_stmt);
 static bool vacuum_rewrites_heap(VacuumStmt *vacuum_stmt);
 static void invalidate_graph_for_rangevar(RangeVar *relation);
+static void invalidate_rewritten_graphs(Node *parsetree);
 
 static void
 invalidate_extension_cache_callback(Datum argument, Oid relationId)
@@ -187,6 +188,69 @@ static void invalidate_graph_for_rangevar(RangeVar *relation)
 }
 
 /*
+ * Invalidate the graphs whose tables are rewritten by a VACUUM FULL or CLUSTER.
+ *
+ * To be called before and after the command. The command can commit before it
+ * rewrites a table, so another backend could load the graph in between.
+ */
+static void invalidate_rewritten_graphs(Node *parsetree)
+{
+    switch (nodeTag(parsetree))
+    {
+    case T_VacuumStmt:
+        {
+            /*
+             * VACUUM FULL rewrites the heap, so every TID the VLE
+             * cache holds moves. Nothing else reports that: it fires
+             * no trigger and touches no version counter, so a cached
+             * context would keep resolving stale TIDs against the new
+             * file and read the wrong tuple, or a block past the end
+             * of a now shorter relation.
+             */
+            VacuumStmt *vstmt = (VacuumStmt *) parsetree;
+
+            if (vacuum_rewrites_heap(vstmt))
+            {
+                if (vstmt->rels == NIL)
+                {
+                    increment_all_graph_versions();
+                }
+                else
+                {
+                    ListCell *lc;
+
+                    foreach(lc, vstmt->rels)
+                    {
+                        VacuumRelation *vrel =
+                            (VacuumRelation *) lfirst(lc);
+
+                        invalidate_graph_for_rangevar(vrel->relation);
+                    }
+                }
+            }
+        }
+        break;
+    case T_ClusterStmt:
+        {
+            /* CLUSTER rewrites the heap for the same reason. */
+            ClusterStmt *cstmt = (ClusterStmt *) parsetree;
+
+            if (cstmt->relation == NULL)
+            {
+                increment_all_graph_versions();
+            }
+            else
+            {
+                invalidate_graph_for_rangevar(cstmt->relation);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/*
  * When Postgres tries to drop AGE using the standard logic, two issues occur:
  *
  * 1. The schema that graphs in stored in are not dropped.
@@ -207,6 +271,7 @@ void ag_ProcessUtility_hook(PlannedStmt *pstmt, const char *queryString,
 {
     bool creating_age = false;
     bool dropping_age = false;
+    bool rewrites_graphs = false;
 
     if (!IsAbortedTransactionBlockState())
     {
@@ -265,53 +330,29 @@ void ag_ProcessUtility_hook(PlannedStmt *pstmt, const char *queryString,
                     }
                 }
                 break;
-            case T_VacuumStmt:
+            case T_CopyStmt:
+                /* the triggers can be disabled */
+                if (((CopyStmt *) parsetree)->is_from)
                 {
-                    /*
-                     * VACUUM FULL rewrites the heap, so every TID the VLE
-                     * cache holds moves. Nothing else reports that: it fires
-                     * no trigger and touches no version counter, so a cached
-                     * context would keep resolving stale TIDs against the new
-                     * file and read the wrong tuple, or a block past the end
-                     * of a now shorter relation.
-                     */
-                    VacuumStmt *vstmt = (VacuumStmt *) parsetree;
-
-                    if (vacuum_rewrites_heap(vstmt))
-                    {
-                        if (vstmt->rels == NIL)
-                        {
-                            increment_all_graph_versions();
-                        }
-                        else
-                        {
-                            ListCell *lc;
-
-                            foreach(lc, vstmt->rels)
-                            {
-                                VacuumRelation *vrel =
-                                    (VacuumRelation *) lfirst(lc);
-
-                                invalidate_graph_for_rangevar(vrel->relation);
-                            }
-                        }
-                    }
+                    invalidate_graph_for_rangevar(
+                        ((CopyStmt *) parsetree)->relation);
                 }
                 break;
+            case T_AlterTableStmt:
+                /* this can rewrite the table */
+                invalidate_graph_for_rangevar(
+                    ((AlterTableStmt *) parsetree)->relation);
+                break;
+            case T_CreateSubscriptionStmt:
+            case T_AlterSubscriptionStmt:
+            case T_DropSubscriptionStmt:
+                /* see is_graph_subscribed() */
+                increment_all_graph_versions();
+                break;
+            case T_VacuumStmt:
             case T_ClusterStmt:
-                {
-                    /* CLUSTER rewrites the heap for the same reason. */
-                    ClusterStmt *cstmt = (ClusterStmt *) parsetree;
-
-                    if (cstmt->relation == NULL)
-                    {
-                        increment_all_graph_versions();
-                    }
-                    else
-                    {
-                        invalidate_graph_for_rangevar(cstmt->relation);
-                    }
-                }
+                invalidate_rewritten_graphs(parsetree);
+                rewrites_graphs = true;
                 break;
             default:
                 break;
@@ -358,6 +399,11 @@ void ag_ProcessUtility_hook(PlannedStmt *pstmt, const char *queryString,
         PG_RE_THROW();
     }
     PG_END_TRY();
+
+    if (rewrites_graphs)
+    {
+        invalidate_rewritten_graphs(pstmt->utilityStmt);
+    }
 
     if (dropping_age)
     {

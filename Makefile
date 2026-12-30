@@ -259,7 +259,7 @@ REGRESS_OPTS = --load-extension=age \
 
 # Tests with concurrent sessions, run by PostgreSQL's isolation tester after the
 # regression tests.
-ISOLATION = edge_endpoints
+ISOLATION = vle_cache edge_endpoints
 ag_isolation_dir = $(ag_regress_dir)/isolation
 ISOLATION_OPTS = --load-extension=age \
                  --inputdir=$(ag_isolation_dir) \

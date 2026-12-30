@@ -36,6 +36,7 @@
 
 #include "utils/load/ag_load_edges.h"
 #include "utils/load/ag_load_labels.h"
+#include "utils/age_global_graph.h"
 #include "utils/load/age_load.h"
 
 static agtype_value *csv_value_to_agtype_value(char *csv_val);
@@ -430,6 +431,9 @@ void insert_edge_simple(Oid graph_oid, char *label_name, graphid edge_id,
                         errmsg("label %s already exists as vertex label", label_name)));
     }
 
+    /* no trigger is fired for this tuple */
+    increment_graph_version(graph_oid);
+
     /* Open the relation */
     label_relation = table_open(get_label_relation(label_name, graph_oid),
                                 RowExclusiveLock);
@@ -480,6 +484,9 @@ void insert_vertex_simple(Oid graph_oid, char *label_name, graphid vertex_id,
                                 label_name)));
     }
 
+    /* no trigger is fired for this tuple */
+    increment_graph_version(graph_oid);
+
     /* Open the relation */
     label_relation = table_open(get_label_relation(label_name, graph_oid),
                                 RowExclusiveLock);
@@ -515,6 +522,10 @@ void insert_batch(batch_insert_state *batch_state)
 {
     List *result;
     int i;
+
+    /* no trigger is fired for these tuples */
+    increment_graph_version(get_graph_oid_for_table(
+        RelationGetRelid(batch_state->resultRelInfo->ri_RelationDesc)));
 
     /* Check constraints for each tuple before inserting */
     if (batch_state->resultRelInfo->ri_RelationDesc->rd_att->constr)

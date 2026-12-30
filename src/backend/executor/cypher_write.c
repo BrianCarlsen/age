@@ -41,6 +41,8 @@
 
 #include "postgres.h"
 
+#include "parser/parsetree.h"
+#include "catalog/ag_catalog.h"
 #include "access/xact.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
@@ -54,6 +56,7 @@ static ExecutorRun_hook_type prev_ExecutorRun_hook = NULL;
 
 static void write_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
                               uint64 count);
+static void report_sql_writes(PlannedStmt *stmt);
 static bool is_write_clause(PlanState *ps);
 static bool visit_write_clauses(PlanState *ps, void *visit);
 static void run_write_clause(CustomScanState *node);
@@ -72,6 +75,33 @@ void cypher_write_fini(void)
     ExecutorRun_hook = prev_ExecutorRun_hook;
 }
 
+/*
+ * Report the changes that SQL makes to the tables of a graph, before they are
+ * made. The triggers on these tables report them too, but they can be disabled,
+ * aren't fired if session_replication_role is replica, and are fired after row
+ * triggers, which can query the graph.
+ */
+static void report_sql_writes(PlannedStmt *stmt)
+{
+    ListCell *lc;
+
+    if (stmt->resultRelations == NIL || !is_age_extension_exists())
+    {
+        return;
+    }
+
+    foreach(lc, stmt->resultRelations)
+    {
+        RangeTblEntry *rte = rt_fetch(lfirst_int(lc), stmt->rtable);
+        Oid graph_oid = get_graph_oid_for_table(rte->relid);
+
+        if (OidIsValid(graph_oid))
+        {
+            increment_graph_version(graph_oid);
+        }
+    }
+}
+
 /* Run the writing clauses of a statement before anything else in its plan. */
 static void write_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
                               uint64 count)
@@ -83,6 +113,7 @@ static void write_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
 
         old_context = MemoryContextSwitchTo(estate->es_query_cxt);
 
+        report_sql_writes(queryDesc->plannedstmt);
         visit_write_clauses(queryDesc->planstate, run_write_clause);
         visit_write_clauses(queryDesc->planstate, check_write_clause);
 
