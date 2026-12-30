@@ -103,6 +103,43 @@ CREATE UNIQUE INDEX ag_label_seq_name_graph_index
     USING btree (seq_name, graph);
 
 --
+-- A graph is identified by the OID of its schema. A dump contains that OID as a
+-- number, but the schema gets another one when the dump is restored. The columns
+-- "namespace" and "relation" are dumped as names, so the rows that a restore
+-- loads get the current OID from there. AGE itself inserts its rows without
+-- triggers, they are always right.
+--
+CREATE FUNCTION ag_catalog.age_set_graph_reference()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, ag_catalog
+    AS $function$
+BEGIN
+    IF TG_TABLE_NAME = 'ag_graph' THEN
+        NEW.graphid := NEW.namespace::oid;
+    ELSE
+        SELECT relnamespace INTO STRICT NEW.graph
+        FROM pg_catalog.pg_class
+        WHERE oid = NEW.relation;
+    END IF;
+
+    RETURN NEW;
+END;
+$function$;
+
+CREATE TRIGGER age_set_graph_reference
+    BEFORE INSERT ON ag_catalog.ag_graph
+    FOR EACH ROW EXECUTE FUNCTION ag_catalog.age_set_graph_reference();
+ALTER TABLE ag_catalog.ag_graph
+    ENABLE ALWAYS TRIGGER age_set_graph_reference;
+
+CREATE TRIGGER age_set_graph_reference
+    BEFORE INSERT ON ag_catalog.ag_label
+    FOR EACH ROW EXECUTE FUNCTION ag_catalog.age_set_graph_reference();
+ALTER TABLE ag_catalog.ag_label
+    ENABLE ALWAYS TRIGGER age_set_graph_reference;
+
+--
 -- catalog lookup functions
 --
 

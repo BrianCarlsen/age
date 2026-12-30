@@ -231,7 +231,8 @@ REGRESS = scan \
           agtype_jsonb_cast \
           containment_selectivity \
           subgraph \
-          extension_security
+          extension_security \
+          graph_restore
 
 ifneq ($(EXTRA_TESTS),)
   REGRESS += $(EXTRA_TESTS)
@@ -398,6 +399,9 @@ endif
 SHAREDIR = $(shell $(PG_CONFIG) --sharedir)
 
 installcheck: export LC_COLLATE=C
+
+# The graph_restore test runs pg_dump and pg_restore of this installation.
+installcheck installcheck-existing: export AGE_PG_BINDIR=$(shell $(PG_CONFIG) --bindir)
 ifneq ($(AGE_HAS_UPGRADE_TEST),)
 .PHONY: _install_upgrade_test_files
 _install_upgrade_test_files: $(age_init_sql) $(age_upgrade_test_sql)  # Build, install synthetic files, generate cleanup script
