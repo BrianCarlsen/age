@@ -155,6 +155,153 @@ SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x ORDER BY id(x) $$) AS (x
  {"id": 1407374883553281, "label": "Valve", "properties": {"n": 2}}::vertex
 (2 rows)
 
+--
+-- A restore without the triggers leaves the old numbers. The graph must not be
+-- used then, and can be repaired.
+--
+SELECT age_repair_graph_references();
+NOTICE:  corrected the schema reference of 0 graph(s)
+ age_repair_graph_references 
+-----------------------------
+ 
+(1 row)
+
+ALTER TABLE ag_graph DISABLE TRIGGER age_set_graph_reference;
+ALTER TABLE ag_label DISABLE TRIGGER age_set_graph_reference;
+DELETE FROM ag_label WHERE graph IN (SELECT graphid FROM saved_graph);
+DELETE FROM ag_graph WHERE graphid IN (SELECT graphid FROM saved_graph);
+INSERT INTO ag_graph
+    SELECT new_oid, name, namespace FROM saved_graph JOIN exchanged ON old_oid = graphid;
+INSERT INTO ag_label
+    SELECT name, new_oid, id, kind, relation, seq_name FROM saved_label JOIN exchanged ON old_oid = graph;
+ALTER TABLE ag_graph ENABLE ALWAYS TRIGGER age_set_graph_reference;
+ALTER TABLE ag_label ENABLE ALWAYS TRIGGER age_set_graph_reference;
+-- a new session, without anything in its caches
+\c :regress_db
+LOAD 'age';
+SET search_path TO ag_catalog;
+\set VERBOSITY terse
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+ERROR:  graph "restore_a" does not refer to its schema
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+ERROR:  graph "restore_a" does not refer to its schema
+SELECT * FROM cypher('restore_b', $$ CREATE (:Customer) $$) AS (x agtype);
+ERROR:  graph "restore_b" does not refer to its schema
+SELECT create_vlabel('restore_b', 'New');
+ERROR:  graph "restore_b" does not refer to its schema
+SELECT drop_graph('restore_a', true);
+ERROR:  graph "restore_a" does not refer to its schema
+-- writes to a label's table are possible, a restore needs them
+INSERT INTO restore_a."Pump" (id, properties)
+    SELECT id, '{"n": 4}' FROM (SELECT _graphid(3, 100) AS id) x;
+SELECT age_repair_graph_references();
+NOTICE:  corrected the schema reference of 2 graph(s)
+ age_repair_graph_references 
+-----------------------------
+ 
+(1 row)
+
+SELECT age_repair_graph_references();
+NOTICE:  corrected the schema reference of 0 graph(s)
+ age_repair_graph_references 
+-----------------------------
+ 
+(1 row)
+
+SELECT count(*) AS wrong FROM ag_graph WHERE graphid <> namespace::oid;
+ wrong 
+-------
+     0
+(1 row)
+
+SELECT count(*) AS wrong FROM ag_label l JOIN pg_class c ON c.oid = l.relation WHERE c.relnamespace <> l.graph;
+ wrong 
+-------
+     0
+(1 row)
+
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x ORDER BY id(x) $$) AS (x agtype);
+                                     x                                      
+----------------------------------------------------------------------------
+ {"id": 844424930131969, "label": "Pump", "properties": {"n": 1}}::vertex
+ {"id": 844424930132068, "label": "Pump", "properties": {"n": 4}}::vertex
+ {"id": 1407374883553281, "label": "Valve", "properties": {"n": 2}}::vertex
+(3 rows)
+
+SELECT * FROM cypher('restore_a', $$ MATCH p = (:Pump)-[*1..2]->() RETURN p $$) AS (p agtype);
+                                                                                                                                             p                                                                                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ [{"id": 844424930131969, "label": "Pump", "properties": {"n": 1}}::vertex, {"id": 1125899906842625, "label": "FEEDS", "end_id": 1407374883553281, "start_id": 844424930131969, "properties": {}}::edge, {"id": 1407374883553281, "label": "Valve", "properties": {"n": 2}}::vertex]::path
+(1 row)
+
+-- a change of the table is still noticed by a loaded graph
+DELETE FROM restore_a."FEEDS";
+SELECT * FROM cypher('restore_a', $$ MATCH p = (:Pump)-[*1..2]->() RETURN p $$) AS (p agtype);
+ p 
+---
+(0 rows)
+
+SELECT * FROM cypher('restore_b', $$ CREATE (x:Customer {n: 5}) RETURN x $$) AS (x agtype);
+                                      x                                       
+------------------------------------------------------------------------------
+ {"id": 844424930131970, "label": "Customer", "properties": {"n": 5}}::vertex
+(1 row)
+
+-- only for the owner of the extension
+CREATE ROLE graph_restore_user;
+GRANT USAGE ON SCHEMA ag_catalog TO graph_restore_user;
+SET ROLE graph_restore_user;
+SELECT age_repair_graph_references();
+ERROR:  permission denied for function age_repair_graph_references
+RESET ROLE;
+REVOKE USAGE ON SCHEMA ag_catalog FROM graph_restore_user;
+DROP ROLE graph_restore_user;
+-- between age_prepare_pg_upgrade() and age_finish_pg_upgrade()
+SET client_min_messages TO warning;
+SELECT age_prepare_pg_upgrade();
+ age_prepare_pg_upgrade 
+------------------------
+ 
+(1 row)
+
+\c :regress_db
+LOAD 'age';
+SET search_path TO ag_catalog;
+SET client_min_messages TO warning;
+\set VERBOSITY terse
+SELECT count(*) FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+ count 
+-------
+     3
+(1 row)
+
+SELECT age_repair_graph_references();
+ERROR:  the database is prepared for pg_upgrade
+-- pg_upgrade gives the schemas new OIDs, the old one can be in use by another
+\c :regress_db
+LOAD 'age';
+SET search_path TO ag_catalog;
+SET client_min_messages TO warning;
+\set VERBOSITY terse
+BEGIN;
+ALTER TABLE ag_label DROP CONSTRAINT fk_graph_oid;
+UPDATE ag_graph SET graphid = 11, namespace = 11 WHERE name = 'restore_a';
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+ERROR:  graph "restore_a" does not refer to its schema
+ROLLBACK;
+SELECT age_finish_pg_upgrade();
+ age_finish_pg_upgrade 
+-----------------------
+ 
+(1 row)
+
+RESET client_min_messages;
+SELECT count(*) FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+ count 
+-------
+     3
+(1 row)
+
 SELECT drop_graph('restore_a', true);
 NOTICE:  drop cascades to 5 other objects
 NOTICE:  graph "restore_a" has been dropped

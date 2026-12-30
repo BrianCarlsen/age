@@ -140,6 +140,80 @@ ALTER TABLE ag_catalog.ag_label
     ENABLE ALWAYS TRIGGER age_set_graph_reference;
 
 --
+-- age_repair_graph_references()
+--
+-- Corrects ag_graph.graphid and ag_label.graph if they are not the OID of the
+-- graph's schema. The triggers above take care of this during a restore; the
+-- function is for databases that were restored without them, by an older version
+-- or with pg_restore --disable-triggers. It does no harm to run it again.
+--
+CREATE FUNCTION ag_catalog._invalidate_label_caches()
+    RETURNS void
+    LANGUAGE c
+    AS 'MODULE_PATHNAME';
+
+REVOKE ALL ON FUNCTION ag_catalog._invalidate_label_caches() FROM PUBLIC;
+
+CREATE FUNCTION ag_catalog.age_repair_graph_references()
+    RETURNS void
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, ag_catalog
+    AS $function$
+DECLARE
+    graphs ag_catalog.ag_graph[];
+    labels ag_catalog.ag_label[];
+    wrong_graphs integer;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+               WHERE attrelid = 'ag_catalog.ag_graph'::regclass
+                 AND attname = 'namespace'
+                 AND atttypid = 'pg_catalog.oid'::regtype) THEN
+        RAISE EXCEPTION 'the database is prepared for pg_upgrade'
+            USING HINT = 'Run age_finish_pg_upgrade() after pg_upgrade, or age_revert_pg_upgrade_changes() to cancel it.';
+    END IF;
+
+    LOCK TABLE ag_catalog.ag_graph, ag_catalog.ag_label
+        IN SHARE ROW EXCLUSIVE MODE;
+
+    SELECT count(*) INTO wrong_graphs
+    FROM ag_catalog.ag_graph
+    WHERE graphid <> namespace::oid;
+
+    IF wrong_graphs > 0 THEN
+        -- The rows are written again instead of updated: the wrong number of one
+        -- graph can be the right number of another one, and the columns are
+        -- unique.
+        SELECT array_agg(g) INTO graphs FROM ag_catalog.ag_graph g;
+        SELECT array_agg(l) INTO labels FROM ag_catalog.ag_label l;
+
+        DELETE FROM ag_catalog.ag_label;
+        DELETE FROM ag_catalog.ag_graph;
+
+        INSERT INTO ag_catalog.ag_graph (graphid, name, namespace)
+        SELECT g.namespace::oid, g.name, g.namespace
+        FROM unnest(graphs) g;
+
+        INSERT INTO ag_catalog.ag_label
+            (name, graph, id, kind, relation, seq_name)
+        SELECT l.name, g.namespace::oid, l.id, l.kind, l.relation, l.seq_name
+        FROM unnest(labels) l
+        JOIN unnest(graphs) g ON g.graphid = l.graph;
+
+        IF (SELECT count(*) FROM ag_catalog.ag_label) <>
+           coalesce(cardinality(labels), 0) THEN
+            RAISE EXCEPTION 'ag_label has labels that belong to no graph';
+        END IF;
+
+        PERFORM ag_catalog._invalidate_label_caches();
+    END IF;
+
+    RAISE NOTICE 'corrected the schema reference of % graph(s)', wrong_graphs;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION ag_catalog.age_repair_graph_references() FROM PUBLIC;
+
+--
 -- catalog lookup functions
 --
 

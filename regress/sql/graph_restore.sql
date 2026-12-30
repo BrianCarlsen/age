@@ -88,5 +88,83 @@ INSERT INTO ag_label
 UNION ALL (TABLE saved_label EXCEPT TABLE ag_label);
 SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x ORDER BY id(x) $$) AS (x agtype);
 
+--
+-- A restore without the triggers leaves the old numbers. The graph must not be
+-- used then, and can be repaired.
+--
+SELECT age_repair_graph_references();
+
+ALTER TABLE ag_graph DISABLE TRIGGER age_set_graph_reference;
+ALTER TABLE ag_label DISABLE TRIGGER age_set_graph_reference;
+DELETE FROM ag_label WHERE graph IN (SELECT graphid FROM saved_graph);
+DELETE FROM ag_graph WHERE graphid IN (SELECT graphid FROM saved_graph);
+INSERT INTO ag_graph
+    SELECT new_oid, name, namespace FROM saved_graph JOIN exchanged ON old_oid = graphid;
+INSERT INTO ag_label
+    SELECT name, new_oid, id, kind, relation, seq_name FROM saved_label JOIN exchanged ON old_oid = graph;
+ALTER TABLE ag_graph ENABLE ALWAYS TRIGGER age_set_graph_reference;
+ALTER TABLE ag_label ENABLE ALWAYS TRIGGER age_set_graph_reference;
+
+-- a new session, without anything in its caches
+\c :regress_db
+LOAD 'age';
+SET search_path TO ag_catalog;
+\set VERBOSITY terse
+
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+SELECT * FROM cypher('restore_b', $$ CREATE (:Customer) $$) AS (x agtype);
+SELECT create_vlabel('restore_b', 'New');
+SELECT drop_graph('restore_a', true);
+
+-- writes to a label's table are possible, a restore needs them
+INSERT INTO restore_a."Pump" (id, properties)
+    SELECT id, '{"n": 4}' FROM (SELECT _graphid(3, 100) AS id) x;
+
+SELECT age_repair_graph_references();
+SELECT age_repair_graph_references();
+SELECT count(*) AS wrong FROM ag_graph WHERE graphid <> namespace::oid;
+SELECT count(*) AS wrong FROM ag_label l JOIN pg_class c ON c.oid = l.relation WHERE c.relnamespace <> l.graph;
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x ORDER BY id(x) $$) AS (x agtype);
+SELECT * FROM cypher('restore_a', $$ MATCH p = (:Pump)-[*1..2]->() RETURN p $$) AS (p agtype);
+-- a change of the table is still noticed by a loaded graph
+DELETE FROM restore_a."FEEDS";
+SELECT * FROM cypher('restore_a', $$ MATCH p = (:Pump)-[*1..2]->() RETURN p $$) AS (p agtype);
+SELECT * FROM cypher('restore_b', $$ CREATE (x:Customer {n: 5}) RETURN x $$) AS (x agtype);
+
+-- only for the owner of the extension
+CREATE ROLE graph_restore_user;
+GRANT USAGE ON SCHEMA ag_catalog TO graph_restore_user;
+SET ROLE graph_restore_user;
+SELECT age_repair_graph_references();
+RESET ROLE;
+REVOKE USAGE ON SCHEMA ag_catalog FROM graph_restore_user;
+DROP ROLE graph_restore_user;
+
+-- between age_prepare_pg_upgrade() and age_finish_pg_upgrade()
+SET client_min_messages TO warning;
+SELECT age_prepare_pg_upgrade();
+\c :regress_db
+LOAD 'age';
+SET search_path TO ag_catalog;
+SET client_min_messages TO warning;
+\set VERBOSITY terse
+SELECT count(*) FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+SELECT age_repair_graph_references();
+-- pg_upgrade gives the schemas new OIDs, the old one can be in use by another
+\c :regress_db
+LOAD 'age';
+SET search_path TO ag_catalog;
+SET client_min_messages TO warning;
+\set VERBOSITY terse
+BEGIN;
+ALTER TABLE ag_label DROP CONSTRAINT fk_graph_oid;
+UPDATE ag_graph SET graphid = 11, namespace = 11 WHERE name = 'restore_a';
+SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+ROLLBACK;
+SELECT age_finish_pg_upgrade();
+RESET client_min_messages;
+SELECT count(*) FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
+
 SELECT drop_graph('restore_a', true);
 SELECT drop_graph('restore_b', true);

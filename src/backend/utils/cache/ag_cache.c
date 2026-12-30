@@ -22,9 +22,11 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_type_d.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/inval.h"
+#include "utils/lsyscache.h"
 
 #include "catalog/ag_graph.h"
 #include "catalog/ag_label.h"
@@ -129,6 +131,8 @@ static graph_cache_data *search_graph_name_cache_miss(Name name);
 static graph_cache_data *search_graph_namespace_cache_miss(Oid namespace);
 static void fill_graph_cache_data(graph_cache_data *cache_data,
                                   HeapTuple tuple, TupleDesc tuple_desc);
+static void check_graph_reference(const graph_cache_data *cache_data,
+                                  TupleDesc tuple_desc);
 
 /* ag_label */
 static void initialize_label_caches(void);
@@ -343,6 +347,7 @@ static graph_cache_data *search_graph_name_cache_miss(Name name)
     HeapTuple tuple;
     bool found;
     graph_name_cache_entry *entry;
+    graph_cache_data data;
 
     memcpy(scan_keys, graph_name_scan_keys, sizeof(graph_name_scan_keys));
     scan_keys[0].sk_argument = NameGetDatum(name);
@@ -366,12 +371,15 @@ static graph_cache_data *search_graph_name_cache_miss(Name name)
         return NULL;
     }
 
+    /* this may raise an error, so do it before there is an entry */
+    fill_graph_cache_data(&data, tuple, RelationGetDescr(ag_graph));
+    check_graph_reference(&data, RelationGetDescr(ag_graph));
+
     /* get a new entry */
     entry = hash_search(graph_name_cache_hash, name, HASH_ENTER, &found);
     Assert(!found); /* no concurrent update on graph_name_cache_hash */
 
-    /* fill the new entry with the retrieved tuple */
-    fill_graph_cache_data(&entry->data, tuple, RelationGetDescr(ag_graph));
+    entry->data = data;
 
     systable_endscan(scan_desc);
     table_close(ag_graph, AccessShareLock);
@@ -403,6 +411,7 @@ static graph_cache_data *search_graph_namespace_cache_miss(Oid namespace)
     HeapTuple tuple;
     bool found;
     graph_namespace_cache_entry *entry;
+    graph_cache_data data;
 
     memcpy(scan_keys, graph_namespace_scan_keys,
            sizeof(graph_namespace_scan_keys));
@@ -428,13 +437,16 @@ static graph_cache_data *search_graph_namespace_cache_miss(Oid namespace)
         return NULL;
     }
 
+    /* this may raise an error, so do it before there is an entry */
+    fill_graph_cache_data(&data, tuple, RelationGetDescr(ag_graph));
+    check_graph_reference(&data, RelationGetDescr(ag_graph));
+
     /* get a new entry */
     entry = hash_search(graph_namespace_cache_hash, &namespace, HASH_ENTER,
                         &found);
     Assert(!found); /* no concurrent update on graph_namespace_cache_hash */
 
-    /* fill the new entry with the retrieved tuple */
-    fill_graph_cache_data(&entry->data, tuple, RelationGetDescr(ag_graph));
+    entry->data = data;
 
     systable_endscan(scan_desc);
     table_close(ag_graph, AccessShareLock);
@@ -463,6 +475,60 @@ static void fill_graph_cache_data(graph_cache_data *cache_data,
     value = heap_getattr(tuple, Anum_ag_graph_namespace, tuple_desc, &is_null);
     Assert(!is_null);
     cache_data->namespace = DatumGetObjectId(value);
+}
+
+/*
+ * The OID of the graph has to be the OID of its schema. It is not if the
+ * database was restored without the triggers of ag_graph and ag_label, or if
+ * age_finish_pg_upgrade() was not run after pg_upgrade. The graph can't be used
+ * then, and the numbers may even be those of another graph.
+ */
+static void check_graph_reference(const graph_cache_data *cache_data,
+                                  TupleDesc tuple_desc)
+{
+    if (cache_data->oid != cache_data->namespace)
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("graph \"%s\" does not refer to its schema",
+                        NameStr(cache_data->name)),
+                 errdetail("ag_graph.graphid is %u, but the OID of the schema is %u. A restore without the triggers of ag_graph and ag_label causes this.",
+                           cache_data->oid, cache_data->namespace),
+                 errhint("Run SELECT ag_catalog.age_repair_graph_references(); as a superuser. It does not change the data of the graph.")));
+    }
+
+    /*
+     * Between age_prepare_pg_upgrade() and age_finish_pg_upgrade() the column
+     * is a plain OID. pg_upgrade does not keep the OIDs of schemas, so only the
+     * name tells whether it is still the right one.
+     */
+    if (TupleDescAttr(tuple_desc, Anum_ag_graph_namespace - 1)->atttypid ==
+        OIDOID)
+    {
+        char *nspname = get_namespace_name(cache_data->namespace);
+
+        if (nspname == NULL || strcmp(nspname, NameStr(cache_data->name)) != 0)
+        {
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("graph \"%s\" does not refer to its schema",
+                            NameStr(cache_data->name)),
+                     errhint("Run SELECT ag_catalog.age_finish_pg_upgrade(); to complete the upgrade.")));
+        }
+    }
+}
+
+PG_FUNCTION_INFO_V1(_invalidate_label_caches);
+
+/*
+ * Makes all sessions read ag_label again. Used after a repair, a session may
+ * have found a label by its table before.
+ */
+Datum _invalidate_label_caches(PG_FUNCTION_ARGS)
+{
+    CacheInvalidateRelcacheAll();
+
+    PG_RETURN_VOID();
 }
 
 static void initialize_label_caches(void)
