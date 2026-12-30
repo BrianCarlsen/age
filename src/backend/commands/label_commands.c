@@ -19,8 +19,11 @@
 
 #include "postgres.h"
 
+#include "access/genam.h"
+#include "access/table.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_attrdef.h"
 #include "catalog/pg_class_d.h"
 #include "commands/defrem.h"
 #include "commands/sequence.h"
@@ -28,18 +31,22 @@
 #include "catalog/pg_trigger.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "parser/parser.h"
 #include "parser/parse_func.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 
 #include "catalog/ag_graph.h"
 #include "catalog/ag_label.h"
 #include "commands/label_commands.h"
 #include "utils/ag_cache.h"
+#include "utils/ag_func.h"
 #include "utils/name_validation.h"
 
 /*
@@ -815,6 +822,138 @@ static void change_label_id_default(char *graph_name, char *label_name,
     AlterTable(tbl_stmt, AccessExclusiveLock, &atuc);
 
     CommandCounterIncrement();
+}
+
+typedef struct set_graph_name_context
+{
+    Oid label_id_func;
+    const char *graph_name;
+    bool changed;
+} set_graph_name_context;
+
+/* Replaces the graph name in _label_id('graph', 'label') */
+static Node *set_graph_name_mutator(Node *node, void *context)
+{
+    set_graph_name_context *cxt = context;
+
+    if (node == NULL)
+    {
+        return NULL;
+    }
+
+    if (IsA(node, FuncExpr) &&
+        ((FuncExpr *)node)->funcid == cxt->label_id_func)
+    {
+        FuncExpr *func = copyObject((FuncExpr *)node);
+        Const *name_const = linitial(func->args);
+
+        if (IsA(name_const, Const) && name_const->consttype == NAMEOID &&
+            !name_const->constisnull &&
+            strcmp(NameStr(*DatumGetName(name_const->constvalue)),
+                   cxt->graph_name) != 0)
+        {
+            Name name = palloc0(sizeof(NameData));
+
+            namestrcpy(name, cxt->graph_name);
+            name_const->constvalue = NameGetDatum(name);
+            cxt->changed = true;
+        }
+
+        return (Node *)func;
+    }
+
+    return expression_tree_mutator(node, set_graph_name_mutator, context);
+}
+
+/*
+ * The default of a label's id contains the name of the graph, so it has to
+ * follow when the graph is renamed. Otherwise no entity can be created anymore,
+ * or, if another graph gets the old name, it gets the id of one of its labels.
+ *
+ * Returns whether the default had another name.
+ */
+bool set_label_default_graph_name(Oid relid, const char *graph_name)
+{
+    set_graph_name_context cxt;
+    Relation rel;
+    AttrNumber attnum;
+    Node *expr;
+
+    /* the lock waits for transactions that still use the old default */
+    rel = table_open(relid, AccessExclusiveLock);
+
+    attnum = get_attnum(relid, AG_VERTEX_COLNAME_ID);
+    if (attnum == InvalidAttrNumber ||
+        !TupleDescAttr(RelationGetDescr(rel), attnum - 1)->atthasdef)
+    {
+        table_close(rel, NoLock);
+        return false;
+    }
+
+    cxt.label_id_func = get_ag_func_oid("_label_id", 2, NAMEOID, NAMEOID);
+    cxt.graph_name = graph_name;
+    cxt.changed = false;
+
+    expr = TupleDescGetDefault(RelationGetDescr(rel), attnum);
+    expr = set_graph_name_mutator(expr, &cxt);
+
+    if (cxt.changed)
+    {
+        CheckTableNotInUse(rel, "ALTER TABLE");
+
+        RemoveAttrDefault(relid, attnum, DROP_RESTRICT, false, true);
+        StoreAttrDefault(rel, attnum, expr, true);
+        CommandCounterIncrement();
+    }
+
+    table_close(rel, NoLock);
+
+    return cxt.changed;
+}
+
+/* Sets the name of the graph in the defaults of all its labels. */
+void set_label_defaults_graph_name(Oid graph_oid, const char *graph_name)
+{
+    ScanKeyData scan_keys[1];
+    Relation ag_label;
+    SysScanDesc scan_desc;
+    HeapTuple tuple;
+    List *relids = NIL;
+    ListCell *lc;
+
+    ScanKeyInit(&scan_keys[0], Anum_ag_label_graph, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(graph_oid));
+
+    ag_label = table_open(ag_label_relation_id(), AccessShareLock);
+    scan_desc = systable_beginscan(ag_label, ag_label_graph_oid_index_id(),
+                                   true, NULL, 1, scan_keys);
+
+    while (HeapTupleIsValid(tuple = systable_getnext(scan_desc)))
+    {
+        bool is_null;
+        Datum value = heap_getattr(tuple, Anum_ag_label_relation,
+                                   RelationGetDescr(ag_label), &is_null);
+
+        relids = lappend_oid(relids, DatumGetObjectId(value));
+    }
+
+    systable_endscan(scan_desc);
+    table_close(ag_label, AccessShareLock);
+
+    foreach (lc, relids)
+    {
+        set_label_default_graph_name(lfirst_oid(lc), graph_name);
+    }
+}
+
+PG_FUNCTION_INFO_V1(_set_label_default_graph_name);
+
+Datum _set_label_default_graph_name(PG_FUNCTION_ARGS)
+{
+    Oid relid = PG_GETARG_OID(0);
+    Name graph_name = PG_GETARG_NAME(1);
+
+    PG_RETURN_BOOL(set_label_default_graph_name(relid, NameStr(*graph_name)));
 }
 
 /* CREATE SEQUENCE `seq_range_var` OWNED BY `schema_name`.`rel_name`."id" */

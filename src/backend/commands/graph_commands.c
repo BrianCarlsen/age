@@ -21,11 +21,13 @@
 
 #include "access/genam.h"
 #include "access/heapam.h"
+#include "catalog/pg_namespace_d.h"
 #include "commands/schemacmds.h"
 #include "commands/tablecmds.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "parser/parser.h"
+#include "storage/lmgr.h"
 
 #include "catalog/ag_graph.h"
 #include "catalog/ag_label.h"
@@ -362,11 +364,31 @@ static void rename_graph(const Name graph_name, const Name new_name)
     char *oldname = NameStr(*graph_name);
     char *newname = NameStr(*new_name);
     char *schema_name;
+    Oid graph_oid;
 
     if (!is_valid_graph_name(newname))
     {
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("new graph name is invalid")));
+    }
+
+    graph_oid = get_graph_oid(oldname);
+    if (OidIsValid(graph_oid))
+    {
+        /*
+         * Wait for sessions that are creating a label in the graph, its default
+         * has the old name too. Then look again, the graph may have been
+         * renamed or dropped in the meantime.
+         */
+        LockDatabaseObject(NamespaceRelationId, graph_oid, 0,
+                           AccessExclusiveLock);
+
+        if (get_graph_oid(oldname) != graph_oid)
+        {
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_SCHEMA),
+                     errmsg("graph \"%s\" does not exist", oldname)));
+        }
     }
 
     /*
@@ -383,6 +405,9 @@ static void rename_graph(const Name graph_name, const Name new_name)
 
     update_graph_name(graph_name, new_name);
     CommandCounterIncrement();
+
+    /* the ids of new vertices and edges depend on the name of the graph */
+    set_label_defaults_graph_name(graph_oid, newname);
 
     ereport(NOTICE,
             (errmsg("graph \"%s\" renamed to \"%s\"", oldname, newname)));

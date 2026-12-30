@@ -76,12 +76,25 @@ ALTER TABLE ag_catalog.ag_label
 -- function is for databases that were restored without them, by an older version
 -- or with pg_restore --disable-triggers. It does no harm to run it again.
 --
+-- It also corrects the name of the graph in the defaults of its labels, which was
+-- not done when older versions renamed a graph.
+--
 CREATE FUNCTION ag_catalog._invalidate_label_caches()
     RETURNS void
     LANGUAGE c
     AS 'MODULE_PATHNAME';
 
 REVOKE ALL ON FUNCTION ag_catalog._invalidate_label_caches() FROM PUBLIC;
+
+CREATE FUNCTION ag_catalog._set_label_default_graph_name(label_relation regclass,
+                                                         graph_name name)
+    RETURNS boolean
+    LANGUAGE c
+    STRICT
+    AS 'MODULE_PATHNAME';
+
+REVOKE ALL ON FUNCTION
+    ag_catalog._set_label_default_graph_name(regclass, name) FROM PUBLIC;
 
 CREATE FUNCTION ag_catalog.age_repair_graph_references()
     RETURNS void
@@ -92,6 +105,9 @@ DECLARE
     graphs ag_catalog.ag_graph[];
     labels ag_catalog.ag_label[];
     wrong_graphs integer;
+    wrong_defaults integer := 0;
+    wrong_ids bigint;
+    label record;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
                WHERE attrelid = 'ag_catalog.ag_graph'::regclass
@@ -136,7 +152,34 @@ BEGIN
         PERFORM ag_catalog._invalidate_label_caches();
     END IF;
 
-    RAISE NOTICE 'corrected the schema reference of % graph(s)', wrong_graphs;
+    FOR label IN
+        SELECT l.relation, l.id, g.name AS graph_name
+        FROM ag_catalog.ag_label l
+        JOIN ag_catalog.ag_graph g ON g.graphid = l.graph
+        WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+                      WHERE c.oid = l.relation)
+        ORDER BY l.graph, l.id
+    LOOP
+        CONTINUE WHEN NOT ag_catalog._set_label_default_graph_name(
+            label.relation, label.graph_name);
+
+        wrong_defaults := wrong_defaults + 1;
+
+        -- If another graph got the old name, its labels were used for new ids.
+        EXECUTE format('SELECT count(*) FROM ONLY %s '
+                       'WHERE ag_catalog._extract_label_id(id)::integer <> $1',
+                       label.relation)
+            INTO wrong_ids USING label.id::integer;
+
+        IF wrong_ids > 0 THEN
+            RAISE WARNING '% row(s) of % have the id of another label',
+                wrong_ids, label.relation
+                USING HINT = 'They were created after the graph was renamed and another graph got its old name. They are not changed, edges may refer to them.';
+        END IF;
+    END LOOP;
+
+    RAISE NOTICE 'corrected the schema reference of % graph(s) and the graph name of % label(s)',
+        wrong_graphs, wrong_defaults;
 END;
 $function$;
 

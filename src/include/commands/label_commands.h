@@ -54,6 +54,8 @@
 
 void create_label(char *graph_name, char *label_name, char label_type,
                   List *parents);
+bool set_label_default_graph_name(Oid relid, const char *graph_name);
+void set_label_defaults_graph_name(Oid graph_oid, const char *graph_name);
 
 Datum create_vlabel(PG_FUNCTION_ARGS);
 

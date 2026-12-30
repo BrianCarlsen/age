@@ -166,5 +166,46 @@ SELECT age_finish_pg_upgrade();
 RESET client_min_messages;
 SELECT count(*) FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype);
 
+--
+-- The default of a label's id contains the name of the graph. It has to follow
+-- when the graph is renamed.
+--
+SELECT create_graph('plant');
+SELECT * FROM cypher('plant', $$
+    CREATE (:Pump {n: 1})-[:FEEDS]->(:Valve {n: 2})
+$$) AS (a agtype);
+SELECT alter_graph('plant', 'RENAME', 'plant_old');
+SELECT * FROM cypher('plant_old', $$
+    CREATE (x:Pump {n: 3})-[e:FEEDS]->(y:Valve {n: 4}) RETURN x, e, y
+$$) AS (x agtype, e agtype, y agtype);
+SELECT * FROM cypher('plant_old', $$ MERGE (x {n: 5}) RETURN x $$) AS (x agtype);
+SELECT * FROM cypher('plant_old', $$ CREATE (x:Tank {n: 6}) RETURN x $$) AS (x agtype);
+INSERT INTO plant_old."Pump" (properties) VALUES ('{"n": 7}') RETURNING id;
+
+-- Another graph with the old name has other ids for the same labels.
+SELECT create_graph('plant');
+SELECT * FROM cypher('plant', $$ CREATE (:Valve {n: 1}) $$) AS (a agtype);
+SELECT * FROM cypher('plant', $$ CREATE (:Pump {n: 2}) $$) AS (a agtype);
+SELECT * FROM cypher('plant_old', $$ CREATE (:Pump {n: 8}) $$) AS (a agtype);
+SELECT * FROM cypher('plant_old', $$ MATCH (x) WHERE x.n = 8 RETURN x $$) AS (x agtype);
+
+-- a rename that is rolled back
+BEGIN;
+SELECT alter_graph('plant_old', 'RENAME', 'plant_new');
+SELECT * FROM cypher('plant_new', $$ CREATE (x:Pump {n: 9}) RETURN x $$) AS (x agtype);
+ROLLBACK;
+SELECT * FROM cypher('plant_old', $$ CREATE (x:Pump {n: 10}) RETURN x $$) AS (x agtype);
+
+-- a graph that was renamed by an older version
+ALTER TABLE ONLY plant_old."Pump" ALTER id SET DEFAULT
+    _graphid(_label_id('plant', 'Pump')::integer, nextval('plant_old."Pump_id_seq"'));
+SELECT * FROM cypher('plant_old', $$ CREATE (:Pump {n: 11}) $$) AS (a agtype);
+SELECT age_repair_graph_references();
+SELECT age_repair_graph_references();
+SELECT * FROM cypher('plant_old', $$ CREATE (x:Pump {n: 12}) RETURN x $$) AS (x agtype);
+
+SELECT drop_graph('plant', true);
+SELECT drop_graph('plant_old', true);
+
 SELECT drop_graph('restore_a', true);
 SELECT drop_graph('restore_b', true);

@@ -160,7 +160,7 @@ SELECT * FROM cypher('restore_a', $$ MATCH (x) RETURN x ORDER BY id(x) $$) AS (x
 -- used then, and can be repaired.
 --
 SELECT age_repair_graph_references();
-NOTICE:  corrected the schema reference of 0 graph(s)
+NOTICE:  corrected the schema reference of 0 graph(s) and the graph name of 0 label(s)
  age_repair_graph_references 
 -----------------------------
  
@@ -195,14 +195,14 @@ ERROR:  graph "restore_a" does not refer to its schema
 INSERT INTO restore_a."Pump" (id, properties)
     SELECT id, '{"n": 4}' FROM (SELECT _graphid(3, 100) AS id) x;
 SELECT age_repair_graph_references();
-NOTICE:  corrected the schema reference of 2 graph(s)
+NOTICE:  corrected the schema reference of 2 graph(s) and the graph name of 0 label(s)
  age_repair_graph_references 
 -----------------------------
  
 (1 row)
 
 SELECT age_repair_graph_references();
-NOTICE:  corrected the schema reference of 0 graph(s)
+NOTICE:  corrected the schema reference of 0 graph(s) and the graph name of 0 label(s)
  age_repair_graph_references 
 -----------------------------
  
@@ -300,6 +300,153 @@ SELECT count(*) FROM cypher('restore_a', $$ MATCH (x) RETURN x $$) AS (x agtype)
  count 
 -------
      3
+(1 row)
+
+--
+-- The default of a label's id contains the name of the graph. It has to follow
+-- when the graph is renamed.
+--
+SELECT create_graph('plant');
+NOTICE:  graph "plant" has been created
+ create_graph 
+--------------
+ 
+(1 row)
+
+SELECT * FROM cypher('plant', $$
+    CREATE (:Pump {n: 1})-[:FEEDS]->(:Valve {n: 2})
+$$) AS (a agtype);
+ a 
+---
+(0 rows)
+
+SELECT alter_graph('plant', 'RENAME', 'plant_old');
+NOTICE:  graph "plant" renamed to "plant_old"
+ alter_graph 
+-------------
+ 
+(1 row)
+
+SELECT * FROM cypher('plant_old', $$
+    CREATE (x:Pump {n: 3})-[e:FEEDS]->(y:Valve {n: 4}) RETURN x, e, y
+$$) AS (x agtype, e agtype, y agtype);
+                                    x                                     |                                                              e                                                              |                                     y                                      
+--------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------
+ {"id": 844424930131970, "label": "Pump", "properties": {"n": 3}}::vertex | {"id": 1125899906842626, "label": "FEEDS", "end_id": 1407374883553282, "start_id": 844424930131970, "properties": {}}::edge | {"id": 1407374883553282, "label": "Valve", "properties": {"n": 4}}::vertex
+(1 row)
+
+SELECT * FROM cypher('plant_old', $$ MERGE (x {n: 5}) RETURN x $$) AS (x agtype);
+                                  x                                   
+----------------------------------------------------------------------
+ {"id": 281474976710657, "label": "", "properties": {"n": 5}}::vertex
+(1 row)
+
+SELECT * FROM cypher('plant_old', $$ CREATE (x:Tank {n: 6}) RETURN x $$) AS (x agtype);
+                                     x                                     
+---------------------------------------------------------------------------
+ {"id": 1688849860263937, "label": "Tank", "properties": {"n": 6}}::vertex
+(1 row)
+
+INSERT INTO plant_old."Pump" (properties) VALUES ('{"n": 7}') RETURNING id;
+       id        
+-----------------
+ 844424930131971
+(1 row)
+
+-- Another graph with the old name has other ids for the same labels.
+SELECT create_graph('plant');
+NOTICE:  graph "plant" has been created
+ create_graph 
+--------------
+ 
+(1 row)
+
+SELECT * FROM cypher('plant', $$ CREATE (:Valve {n: 1}) $$) AS (a agtype);
+ a 
+---
+(0 rows)
+
+SELECT * FROM cypher('plant', $$ CREATE (:Pump {n: 2}) $$) AS (a agtype);
+ a 
+---
+(0 rows)
+
+SELECT * FROM cypher('plant_old', $$ CREATE (:Pump {n: 8}) $$) AS (a agtype);
+ a 
+---
+(0 rows)
+
+SELECT * FROM cypher('plant_old', $$ MATCH (x) WHERE x.n = 8 RETURN x $$) AS (x agtype);
+                                    x                                     
+--------------------------------------------------------------------------
+ {"id": 844424930131972, "label": "Pump", "properties": {"n": 8}}::vertex
+(1 row)
+
+-- a rename that is rolled back
+BEGIN;
+SELECT alter_graph('plant_old', 'RENAME', 'plant_new');
+NOTICE:  graph "plant_old" renamed to "plant_new"
+ alter_graph 
+-------------
+ 
+(1 row)
+
+SELECT * FROM cypher('plant_new', $$ CREATE (x:Pump {n: 9}) RETURN x $$) AS (x agtype);
+                                    x                                     
+--------------------------------------------------------------------------
+ {"id": 844424930131973, "label": "Pump", "properties": {"n": 9}}::vertex
+(1 row)
+
+ROLLBACK;
+SELECT * FROM cypher('plant_old', $$ CREATE (x:Pump {n: 10}) RETURN x $$) AS (x agtype);
+                                     x                                     
+---------------------------------------------------------------------------
+ {"id": 844424930131974, "label": "Pump", "properties": {"n": 10}}::vertex
+(1 row)
+
+-- a graph that was renamed by an older version
+ALTER TABLE ONLY plant_old."Pump" ALTER id SET DEFAULT
+    _graphid(_label_id('plant', 'Pump')::integer, nextval('plant_old."Pump_id_seq"'));
+SELECT * FROM cypher('plant_old', $$ CREATE (:Pump {n: 11}) $$) AS (a agtype);
+ a 
+---
+(0 rows)
+
+SELECT age_repair_graph_references();
+WARNING:  1 row(s) of plant_old."Pump" have the id of another label
+NOTICE:  corrected the schema reference of 0 graph(s) and the graph name of 1 label(s)
+ age_repair_graph_references 
+-----------------------------
+ 
+(1 row)
+
+SELECT age_repair_graph_references();
+NOTICE:  corrected the schema reference of 0 graph(s) and the graph name of 0 label(s)
+ age_repair_graph_references 
+-----------------------------
+ 
+(1 row)
+
+SELECT * FROM cypher('plant_old', $$ CREATE (x:Pump {n: 12}) RETURN x $$) AS (x agtype);
+                                     x                                     
+---------------------------------------------------------------------------
+ {"id": 844424930131976, "label": "Pump", "properties": {"n": 12}}::vertex
+(1 row)
+
+SELECT drop_graph('plant', true);
+NOTICE:  drop cascades to 4 other objects
+NOTICE:  graph "plant" has been dropped
+ drop_graph 
+------------
+ 
+(1 row)
+
+SELECT drop_graph('plant_old', true);
+NOTICE:  drop cascades to 6 other objects
+NOTICE:  graph "plant_old" has been dropped
+ drop_graph 
+------------
+ 
 (1 row)
 
 SELECT drop_graph('restore_a', true);
