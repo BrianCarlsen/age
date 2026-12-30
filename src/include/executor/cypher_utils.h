@@ -101,6 +101,7 @@ typedef struct cypher_delete_custom_scan_state
     cypher_delete_information *delete_data;
     int flags;
     List *edge_labels;
+    Snapshot xact_snapshot;         /* while deleting edges, see delete_entity */
 
     /*
      * Deleted vertex IDs are stored in this hashtable.
@@ -169,6 +170,7 @@ void init_result_rel_info_generated(ResultRelInfo *result_rel_info,
                                     EState *estate);
 
 bool entity_exists(EState *estate, Oid graph_oid, graphid id);
+bool lock_vertex(EState *estate, Oid graph_oid, graphid id);
 HeapTuple insert_entity_tuple(ResultRelInfo *resultRelInfo,
                               TupleTableSlot *elemTupleSlot,
                               EState *estate);

@@ -257,8 +257,21 @@ REGRESS_OPTS = --load-extension=age \
                --encoding=UTF-8 \
                --temp-config $(ag_regress_dir)/age_regression.conf
 
+# Tests with concurrent sessions, run by PostgreSQL's isolation tester after the
+# regression tests.
+ISOLATION = edge_endpoints
+ag_isolation_dir = $(ag_regress_dir)/isolation
+ISOLATION_OPTS = --load-extension=age \
+                 --inputdir=$(ag_isolation_dir) \
+                 --outputdir=$(ag_isolation_dir) \
+                 --temp-instance=$(ag_isolation_dir)/instance \
+                 --port=61958 \
+                 --encoding=UTF-8 \
+                 --temp-config $(ag_regress_dir)/age_regression.conf
+
 ag_regress_out = instance/ log/ results/ regression.*
 EXTRA_CLEAN = $(addprefix $(ag_regress_dir)/, $(ag_regress_out)) \
+              $(addprefix $(ag_isolation_dir)/, $(ag_regress_out) output_iso/) \
               src/backend/parser/cypher_gram.c \
               src/include/parser/cypher_gram_def.h \
               src/include/parser/cypher_kwlist_d.h \

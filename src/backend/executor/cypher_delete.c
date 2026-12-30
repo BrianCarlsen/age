@@ -19,12 +19,14 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "executor/executor.h"
 #include "storage/bufmgr.h"
 #include "common/hashfn.h"
 #include "miscadmin.h"
 #include "utils/acl.h"
 #include "utils/rls.h"
+#include "utils/snapmgr.h"
 
 #include "catalog/ag_label.h"
 #include "executor/cypher_executor.h"
@@ -44,7 +46,7 @@ static agtype_value *extract_entity(CustomScanState *node,
                                     TupleTableSlot *scanTupleSlot,
                                     int entity_position);
 static void delete_entity(EState *estate, ResultRelInfo *resultRelInfo,
-                          HeapTuple tuple);
+                          HeapTuple tuple, Snapshot xact_snapshot);
 
 const CustomExecMethods cypher_delete_exec_methods = {DELETE_SCAN_STATE_NAME,
                                                       begin_cypher_delete,
@@ -94,13 +96,6 @@ static void begin_cypher_delete(CustomScanState *node, EState *estate,
 
         ExecAssignProjectionInfo(&node->ss.ps, tupdesc);
     }
-
-    /*
-     * Get all the labels that are visible to this delete clause at this point
-     * in the transaction. To be used later when the delete clause finds
-     * vertices.
-     */
-    css->edge_labels = get_all_edge_labels_per_graph(estate, css->delete_data->graph_oid);
 
     /* init vertex_id_htab */
     MemSet(&hashctl, 0, sizeof(hashctl));
@@ -223,7 +218,7 @@ static agtype_value *extract_entity(CustomScanState *node,
  * described by the resultRelInfo.
  */
 static void delete_entity(EState *estate, ResultRelInfo *resultRelInfo,
-                          HeapTuple tuple)
+                          HeapTuple tuple, Snapshot xact_snapshot)
 {
     ResultRelInfo **saved_resultRels;
     LockTupleMode lockmode;
@@ -231,6 +226,20 @@ static void delete_entity(EState *estate, ResultRelInfo *resultRelInfo,
     TM_Result lock_result;
     TM_Result delete_result;
     Buffer buffer;
+
+    /* the transaction must not act on something that it can't see */
+    if (xact_snapshot != NULL)
+    {
+        TransactionId xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+
+        if (!TransactionIdIsCurrentTransactionId(xmin) &&
+            XidInMVCCSnapshot(xmin, xact_snapshot))
+        {
+            ereport(ERROR,
+                    (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                     errmsg("could not serialize access due to concurrent update")));
+        }
+    }
 
     /* Find the physical tuple, this variable is coming from */
     saved_resultRels = estate->es_result_relations;
@@ -296,6 +305,13 @@ static void delete_entity(EState *estate, ResultRelInfo *resultRelInfo,
 
         /* Update command id in estate */
         estate->es_snapshot->curcid = GetCurrentCommandId(false);
+    }
+    else if (lock_result == TM_Updated || lock_result == TM_Deleted)
+    {
+        /* another session changed it, the application can try again */
+        ereport(ERROR,
+                (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                 errmsg("could not serialize access due to concurrent update")));
     }
     else if (lock_result != TM_Invisible && lock_result != TM_SelfModified)
     {
@@ -487,7 +503,7 @@ static void process_delete_list(CustomScanState *node)
                 }
 
                 /* At this point, we are ready to delete the node/vertex. */
-                delete_entity(estate, resultRelInfo, heap_tuple);
+                delete_entity(estate, resultRelInfo, heap_tuple, NULL);
             }
 
             if (shouldFree)
@@ -620,7 +636,8 @@ static void process_edges_by_index(Oid index_oid,
                 }
                 
                 tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
-                delete_entity(estate, resultRelInfo, tuple);
+                delete_entity(estate, resultRelInfo, tuple,
+                              css->xact_snapshot);
                 
                 if (shouldFree) 
                 {
@@ -654,12 +671,27 @@ static void check_for_connected_edges(CustomScanState *node)
         (cypher_delete_custom_scan_state *)node;
     EState *estate = css->css.ss.ps.state;
     char *graph_name = css->delete_data->graph_name;
+    Snapshot old_snapshot;
 
     /* nothing to look for if no vertex was deleted */
     if (hash_get_num_entries(css->vertex_id_htab) == 0)
     {
         return;
     }
+
+    /*
+     * Another session can have created an edge to one of the vertices after
+     * this statement started. It held a lock on the vertex until it committed,
+     * see lock_vertex(), and no more edges can be created now. So look at what
+     * is committed now, instead of what the statement sees.
+     */
+    old_snapshot = estate->es_snapshot;
+    css->xact_snapshot = IsolationUsesXactSnapshot() ? old_snapshot : NULL;
+    estate->es_snapshot = RegisterSnapshot(GetLatestSnapshot());
+
+    /* this includes labels that were created meanwhile */
+    css->edge_labels = get_all_edge_labels_per_graph(
+        estate, css->delete_data->graph_oid);
 
     /* scans each label from css->edge_labels */
     foreach (lc, css->edge_labels)
@@ -788,7 +820,8 @@ static void check_for_connected_edges(CustomScanState *node)
                             }
                         }
 
-                        delete_entity(estate, resultRelInfo, tuple);
+                        delete_entity(estate, resultRelInfo, tuple,
+                              css->xact_snapshot);
                     }
                     else
                     {
@@ -807,4 +840,8 @@ static void check_for_connected_edges(CustomScanState *node)
 
         destroy_entity_result_rel_info(resultRelInfo);
     }
+
+    UnregisterSnapshot(estate->es_snapshot);
+    estate->es_snapshot = old_snapshot;
+    css->xact_snapshot = NULL;
 }

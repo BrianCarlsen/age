@@ -785,6 +785,22 @@ Node *create_cypher_merge_plan_state(CustomScan *cscan)
 }
 
 /*
+ * A vertex that MERGE connects a new edge to must exist until the edge is
+ * committed. An earlier clause, or another session, could have deleted it.
+ */
+static void lock_existing_vertex(cypher_merge_custom_scan_state *css,
+                                 cypher_target_node *node, graphid id)
+{
+    if (!lock_vertex(css->css.ss.ps.state, css->graph_oid, id))
+    {
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("vertex assigned to variable %s was deleted",
+                        node->variable_name)));
+    }
+}
+
+/*
  * Creates the vertex entity, returns the vertex's id in case the caller is
  * the create_edge function.
  */
@@ -972,6 +988,11 @@ static Datum merge_vertex(cypher_merge_custom_scan_state *css,
         /* retrieve the id of the vertex */
         id = path_array[path_index]->id;
 
+        if (should_insert)
+        {
+            lock_existing_vertex(css, node, DATUM_GET_GRAPHID(id));
+        }
+
         /*
          * Add the Datum to the list of entities for creating the path variable
          */
@@ -1018,26 +1039,9 @@ static Datum merge_vertex(cypher_merge_custom_scan_state *css,
         /* extract the graphid and cast to a Datum */
         id = GRAPHID_GET_DATUM(id_value->val.int_value);
 
-        /*
-         * Its possible the variable has already been deleted. There are two
-         * ways this can happen. One is the query explicitly deleted the
-         * variable, the is_deleted flag will catch that. However, it is
-         * possible the user deleted the vertex using another variable name. We
-         * need to scan the table to find the vertex's current status relative
-         * to this CREATE clause. If the variable was initially created in this
-         * clause, we can skip this check, because the transaction system
-         * guarantees that nothing can happen to that tuple, as far as we are
-         * concerned with at this time.
-         */
-        if (!SAFE_TO_SKIP_EXISTENCE_CHECK(node->flags))
+        if (should_insert)
         {
-            if (!entity_exists(estate, css->graph_oid, DATUM_GET_GRAPHID(id)))
-            {
-                ereport(ERROR,
-                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                     errmsg("vertex assigned to variable %s was deleted",
-                            node->variable_name)));
-            }
+            lock_existing_vertex(css, node, DATUM_GET_GRAPHID(id));
         }
 
         /*

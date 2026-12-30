@@ -177,7 +177,13 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
                      errmsg("tuple to be updated was already modified")));
         }
 
-        if (result != TM_Ok)
+        if (result == TM_Updated || result == TM_Deleted)
+        {
+            ereport(ERROR,
+                    (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                     errmsg("could not serialize access due to concurrent update")));
+        }
+        else if (result != TM_Ok)
         {
             ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR),
                     errmsg("Entity failed to be updated: %i", result)));
@@ -200,6 +206,13 @@ static HeapTuple update_entity_tuple(ResultRelInfo *resultRelInfo,
         ereport(ERROR,
                 (errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
                  errmsg("tuple to be updated was already modified")));
+    }
+    else if (lock_result == TM_Updated || lock_result == TM_Deleted)
+    {
+        /* another session changed it, the application can try again */
+        ereport(ERROR,
+                (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                 errmsg("could not serialize access due to concurrent update")));
     }
     else
     {

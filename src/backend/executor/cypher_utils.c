@@ -24,6 +24,9 @@
 
 #include "postgres.h"
 
+#include "access/genam.h"
+#include "access/tableam.h"
+#include "access/xact.h"
 #include "executor/executor.h"
 #include "executor/nodeModifyTable.h"
 #include "miscadmin.h"
@@ -344,6 +347,96 @@ bool entity_exists(EState *estate, Oid graph_oid, graphid id)
     estate->es_snapshot->curcid = saved_curcid;
 
     return result;
+}
+
+/*
+ * Lock a vertex that an edge is about to refer to, until the end of the
+ * transaction. Returns false if the vertex doesn't exist anymore.
+ *
+ * This is what PostgreSQL does for a foreign key. The lock makes a concurrent
+ * DELETE of the vertex wait, but not a SET or the creation of other edges.
+ * check_for_connected_edges() is the other half.
+ */
+bool lock_vertex(EState *estate, Oid graph_oid, graphid id)
+{
+    label_cache_data *label;
+    ScanKeyData key;
+    Relation rel;
+    SysScanDesc scan;
+    HeapTuple tuple;
+    Oid index_oid;
+    bool exists = false;
+    CommandId saved_curcid = estate->es_snapshot->curcid;
+
+    label = search_label_graph_oid_cache(graph_oid, GET_LABEL_ID(id));
+    if (label == NULL)
+    {
+        return false;
+    }
+
+    /* also find a vertex that this statement, or this row, created */
+    CommandCounterIncrement();
+    estate->es_snapshot->curcid = GetCurrentCommandId(false);
+
+    rel = table_open(label->relation, RowShareLock);
+    index_oid = find_usable_btree_index_for_attr(rel,
+                                                 Anum_ag_label_vertex_table_id);
+    ScanKeyInit(&key, Anum_ag_label_vertex_table_id, BTEqualStrategyNumber,
+                F_GRAPHIDEQ, GRAPHID_GET_DATUM(id));
+    scan = systable_beginscan(rel, index_oid, OidIsValid(index_oid),
+                              estate->es_snapshot, 1, &key);
+    tuple = systable_getnext(scan);
+
+    if (HeapTupleIsValid(tuple))
+    {
+        /* nobody else can delete a vertex that they don't see yet */
+        if (TransactionIdIsCurrentTransactionId(
+                HeapTupleHeaderGetXmin(tuple->t_data)))
+        {
+            exists = true;
+        }
+        else
+        {
+            TupleTableSlot *slot = table_slot_create(rel, NULL);
+            ItemPointerData tid = tuple->t_self;
+            TM_FailureData failure;
+            TM_Result result;
+            uint8 flags = TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS;
+
+            /*
+             * The vertex can have newer versions, because of a SET. All of
+             * them have to be locked, or it could be deleted through one.
+             */
+            if (!IsolationUsesXactSnapshot())
+            {
+                flags |= TUPLE_LOCK_FLAG_FIND_LAST_VERSION;
+            }
+
+            result = table_tuple_lock(rel, &tid, estate->es_snapshot, slot,
+                                      GetCurrentCommandId(false),
+                                      LockTupleKeyShare, LockWaitBlock,
+                                      flags, &failure);
+            if (result == TM_Ok)
+            {
+                exists = true;
+            }
+            else if (IsolationUsesXactSnapshot() &&
+                     (result == TM_Updated || result == TM_Deleted))
+            {
+                ereport(ERROR,
+                        (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                         errmsg("could not serialize access due to concurrent update")));
+            }
+
+            ExecDropSingleTupleTableSlot(slot);
+        }
+    }
+
+    systable_endscan(scan);
+    table_close(rel, NoLock);
+    estate->es_snapshot->curcid = saved_curcid;
+
+    return exists;
 }
 
 /*

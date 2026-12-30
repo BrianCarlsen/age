@@ -1,0 +1,1429 @@
+Parsed test spec with 4 sessions
+
+starting permutation: c_rc d_rc c_read d_read c_create d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  Cannot delete a vertex that has edge(s). Delete the edge(s) first, or try DETACH DELETE.
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read d_delete c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_create: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set c_create d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  Cannot delete a vertex that has edge(s). Delete the edge(s) first, or try DETACH DELETE.
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set d_delete c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_create: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read c_create d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_detach: <... completed>
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read d_detach c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_create: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set c_create d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_detach: <... completed>
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set d_detach c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_create: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read c_merge d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  Cannot delete a vertex that has edge(s). Delete the edge(s) first, or try DETACH DELETE.
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read d_delete c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_merge: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set c_merge d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  Cannot delete a vertex that has edge(s). Delete the edge(s) first, or try DETACH DELETE.
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set d_delete c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_merge: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read c_merge d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_detach: <... completed>
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read d_detach c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_merge: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set c_merge d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_detach: <... completed>
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rc d_rc c_read d_read u_set d_detach c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_merge: <... completed>
+ERROR:  vertex assigned to variable b was deleted
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read c_create d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  Cannot delete a vertex that has edge(s). Delete the edge(s) first, or try DETACH DELETE.
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read d_delete c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_create: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set c_create d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set d_delete c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read c_create d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_detach: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read d_detach c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_create: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set c_create d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set d_detach c_create d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_create: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 CREATE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read c_merge d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  Cannot delete a vertex that has edge(s). Delete the edge(s) first, or try DETACH DELETE.
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read d_delete c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_merge: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set c_merge d_delete c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set d_delete c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_delete: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read c_merge d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype); <waiting ...>
+step c_commit: COMMIT;
+step d_detach: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read d_detach c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype); <waiting ...>
+step d_commit: COMMIT;
+step c_merge: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    0|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set c_merge d_detach c_commit d_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_commit: COMMIT;
+step d_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: c_rr d_rr c_read d_read u_set d_detach c_merge d_commit c_commit k_dangling
+count
+-----
+    1
+(1 row)
+
+step c_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step c_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step d_read: SELECT * FROM cypher('iso_edge', $$ MATCH (n:N) RETURN count(n) $$) AS (n agtype);
+n
+-
+2
+(1 row)
+
+step u_set: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 SET b.x = 1 $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_detach: SELECT * FROM cypher('iso_edge', $$ MATCH (b:N) WHERE b.i = 2 DETACH DELETE b $$) AS (r agtype);
+ERROR:  could not serialize access due to concurrent update
+step c_merge: SELECT * FROM cypher('iso_edge', $$ MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i = 2 MERGE (a)-[:R]->(b) $$) AS (r agtype);
+r
+-
+(0 rows)
+
+step d_commit: COMMIT;
+step c_commit: COMMIT;
+step k_dangling: SELECT count(*) AS edges, count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM iso_edge._ag_label_vertex v WHERE v.id = e.end_id)) AS dangling FROM iso_edge."R" e;
+edges|dangling
+-----+--------
+    1|       0
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
