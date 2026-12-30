@@ -171,7 +171,7 @@ DEPFILES = $(OBJS:.o=.d)
 EXTENSION = age
 
 # to allow cleaning of previous (old) age--.sql files
-all_age_sql = $(shell find . -maxdepth 1 -type f -regex './age--[0-9]+\.[0-9]+\.[0-9]+\.sql')
+all_age_sql = $(shell find . -maxdepth 1 -type f -regex './age--[0-9]+\.[0-9]+\.[0-9]+\(\.[0-9]+\)?\.sql')
 
 SQLS := $(shell cat sql/sql_files)
 SQLS := $(addprefix sql/,$(SQLS))

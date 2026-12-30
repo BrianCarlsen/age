@@ -20,20 +20,15 @@
 -- This will only work within a major version of PostgreSQL, not across
 -- major versions.
 
---* This is a TEMPLATE for upgrading from the previous version of Apache AGE
---* Please adjust the below ALTER EXTENSION to reflect the -- correct version it
---* is upgrading to.
-
--- This will only work within a major version of PostgreSQL, not across
--- major versions.
-
 -- complain if script is sourced in psql, rather than via CREATE EXTENSION
-\echo Use "ALTER EXTENSION age UPDATE TO '1.X.0'" to load this file. \quit
+\echo Use "ALTER EXTENSION age UPDATE TO '1.8.0.1'" to load this file. \quit
 
---* Please add all additions, deletions, and modifications to the end of this
---* file. We need to keep the order of these changes.
---* REMOVE ALL LINES ABOVE, and this one, that start with --*
+-- 1.8.0.1 is a maintenance version of 1.8.0. The fourth part keeps it apart from
+-- the versions of Apache AGE, which have three.
 
+-- The strategy numbers of >= and > were swapped in the agtype B-tree operator
+-- family. Index scans with >= left out the rows that are equal, and those with >
+-- returned them. It does no harm to run this again.
 DO $$
 DECLARE
     btree_family oid;
